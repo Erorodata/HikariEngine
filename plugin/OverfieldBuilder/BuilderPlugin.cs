@@ -65,6 +65,8 @@ namespace OverfieldBuilder
         private float _hbTimer = 0f;
         private Vector3? _pendingTeleport = null;
         private string _pendingSpawnAsset = null;
+        private bool _pendingNewScene = false;
+        private GameObject _sandboxRoot = null;
 
         // 3D Placed Objects + Transform Gizmo + Undo
         private readonly List<GameObject> _placed = new List<GameObject>();
@@ -118,6 +120,12 @@ namespace OverfieldBuilder
                     _pitch = cam.transform.eulerAngles.x;
                 }
                 _status = $"Jumped 3D camera to ({(int)(tp.x * 100)}, {(int)(tp.y * 100)}, {(int)(tp.z * 100)})";
+            }
+
+            if (_pendingNewScene)
+            {
+                _pendingNewScene = false;
+                CreateEmptySandboxScene();
             }
 
             if (!string.IsNullOrEmpty(_pendingSpawnAsset))
@@ -353,6 +361,84 @@ namespace OverfieldBuilder
             });
         }
 
+        private void CreateEmptySandboxScene()
+        {
+            try
+            {
+                if (_sandboxRoot != null) UnityEngine.Object.Destroy(_sandboxRoot);
+                // Hide blocking title/error UI canvases so the user gets a clean empty 3D viewport offline
+                foreach (var cv in UnityEngine.Object.FindObjectsOfType<GameObject>())
+                {
+                    if (cv == null || cv.name.StartsWith("Hikari")) continue;
+                    string n = cv.name.ToLowerInvariant();
+                    if (n.Contains("canvas") || n.Contains("uiroot") || n.Contains("login") || n.Contains("splash") || n.Contains("tip"))
+                        cv.SetActive(false);
+                }
+
+                _sandboxRoot = new GameObject("HikariSandboxWorld");
+                UnityEngine.Object.DontDestroyOnLoad(_sandboxRoot);
+
+                // Ground plane (100m x 100m) with collider so raycast placement works immediately
+                var ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
+                ground.name = "HikariSandboxGround";
+                ground.transform.SetParent(_sandboxRoot.transform, false);
+                ground.transform.position = Vector3.zero;
+                ground.transform.localScale = new Vector3(12f, 1f, 12f);
+                var gr = ground.GetComponent<Renderer>();
+                if (gr != null && gr.material != null) gr.material.color = new Color(0.24f, 0.28f, 0.34f, 1f);
+
+                // Clean directional sunlight
+                var lightGo = new GameObject("HikariSandboxSun");
+                lightGo.transform.SetParent(_sandboxRoot.transform, false);
+                lightGo.transform.rotation = Quaternion.Euler(48f, -35f, 0f);
+                var lt = lightGo.AddComponent<Light>();
+                lt.type = LightType.Directional;
+                lt.intensity = 1.15f;
+
+                // Ensure a clean active Main Camera positioned over the empty map
+                var cam = Camera.main;
+                if (cam == null)
+                {
+                    var camGo = new GameObject("HikariSandboxCamera");
+                    camGo.tag = "MainCamera";
+                    camGo.transform.SetParent(_sandboxRoot.transform, false);
+                    cam = camGo.AddComponent<Camera>();
+                }
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = new Color(0.11f, 0.14f, 0.20f, 1f);
+                cam.transform.position = new Vector3(0f, 6f, -12f);
+                cam.transform.LookAt(Vector3.zero);
+                if (!_freeCam) ToggleFreeCam();
+                _camPos = cam.transform.position;
+                _yaw = cam.transform.eulerAngles.y;
+                _pitch = cam.transform.eulerAngles.x;
+
+                _status = "Empty 3D Sandbox Map created (Offline Mode)!";
+            }
+            catch (Exception ex)
+            {
+                _status = $"Sandbox error: {ex.Message}";
+            }
+        }
+
+        private void ToggleCollider(GameObject go)
+        {
+            if (go == null) return;
+            var cols = go.GetComponentsInChildren<Collider>(true);
+            if (cols != null && cols.Length > 0)
+            {
+                bool nextState = !cols[0].enabled;
+                foreach (var c in cols) if (c != null) c.enabled = nextState;
+                _status = $"{go.name}: Collider {(nextState ? "ON" : "OFF")}";
+            }
+            else
+            {
+                var bc = go.AddComponent<BoxCollider>();
+                bc.enabled = true;
+                _status = $"{go.name}: Added BoxCollider (ON)";
+            }
+        }
+
         private void ClearPlaced()
         {
             foreach (var m in _placed) if (m != null) UnityEngine.Object.Destroy(m);
@@ -379,7 +465,10 @@ namespace OverfieldBuilder
                     var resp = await Http.PostAsync($"{BridgeUrl}/api/live/heartbeat", new StringContent(json, Encoding.UTF8, "application/json"));
                     if (!resp.IsSuccessStatusCode) { _connected = false; return; }
                     string body = await resp.Content.ReadAsStringAsync();
+                    bool wasConn = _connected;
                     _connected = true;
+                    if (!wasConn) _status = "Connected to HikariEngine Studio!";
+                    if (body.Contains("\"new_scene\"")) _pendingNewScene = true;
                     if (body.Contains("\"teleport\""))
                     {
                         _pendingTeleport = new Vector3(ExtractNum(body, "\"x\"") / 100f, ExtractNum(body, "\"y\"") / 100f, ExtractNum(body, "\"z\"") / 100f);
@@ -440,8 +529,10 @@ namespace OverfieldBuilder
             y += 24;
 
             if (GUI.Button(new Rect(x, y, w * 0.48f, 26), _freeCam ? "Free-Cam: ON (F6)" : "Free-Cam: OFF (F6)")) ToggleFreeCam();
-            if (GUI.Button(new Rect(x + w * 0.52f, y, w * 0.48f, 26), $"Clear ({_placed.Count})")) ClearPlaced();
-            y += 32;
+            if (GUI.Button(new Rect(x + w * 0.52f, y, w * 0.48f, 26), "New Empty Map (Offline)")) CreateEmptySandboxScene();
+            y += 30;
+            if (GUI.Button(new Rect(x, y, w, 24), $"Clear Placed Objects ({_placed.Count})")) ClearPlaced();
+            y += 28;
 
             for (int i = 0; i < _kinds.Length; i++)
             {
@@ -493,9 +584,11 @@ namespace OverfieldBuilder
                 if (GUI.Button(new Rect(x + (bw + 2) * 4, y, bw, 24), "-Z")) ApplyTransformDelta(sel, new Vector3(0, 0, -_stepAmt));
                 if (GUI.Button(new Rect(x + (bw + 2) * 5, y, bw, 24), "+Z")) ApplyTransformDelta(sel, new Vector3(0, 0, _stepAmt));
                 y += 30;
-                if (GUI.Button(new Rect(x, y, w * 0.64f, 26), "Push Selected Coords to Studio"))
+                if (GUI.Button(new Rect(x, y, w * 0.44f, 26), "Push to Studio"))
                     PushCoordsToStudio(sel.transform.position, ((int)sel.transform.eulerAngles.y % 360 + 360) % 360);
-                if (GUI.Button(new Rect(x + w * 0.67f, y, w * 0.33f, 26), "Delete Obj"))
+                if (GUI.Button(new Rect(x + w * 0.46f, y, w * 0.28f, 26), "Collider"))
+                    ToggleCollider(sel);
+                if (GUI.Button(new Rect(x + w * 0.76f, y, w * 0.24f, 26), "Delete"))
                 {
                     UnityEngine.Object.Destroy(sel);
                     _placed.RemoveAt(_selIdx);
