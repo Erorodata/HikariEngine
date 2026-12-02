@@ -1,0 +1,12 @@
+# Never commit game client binaries, junctions, or build artifacts
+Client/
+graphify-out/
+__pycache__/
+*.pyc
+plugin/**/bin/
+plugin/**/obj/
+*.dll
+*.exe
+*.bundle
+*.bak
+*.log
