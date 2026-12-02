@@ -1,38 +1,33 @@
-# HikariEngine
+# HikariEngine v3.0 — Native 3D Game Engine for OverField
 
-**Hybrid 3D Builder & Content Creation Studio for OverField Private Servers (Rozefield).**
-
-HikariEngine lets server owners author new Story Chapters, Quests, Branching Dialogues, NPCs, Shops, 3D Field Areas, Dungeons/Stages, and Build Fixes — combining a lightweight **Desktop Studio Companion** (`builder_server.py` + Web UI) with an isolated **3D Builder Client** (`OverfieldBuilder.dll`, BepInEx 6 IL2CPP) over a live local HTTP bridge (`127.0.0.1:8787`).
+**Zero web wrapper. Zero browser required.** HikariEngine v3.0 runs natively inside the real 3D OverField Unity IL2CPP engine, combining **Snowdrop's Live Hot-Reload & Drag-Drop Component Architecture**, **Blender's Modal 3D Transforms**, and **CryEngine's WYSIWYP Play-In-Editor**.
 
 ---
 
-## Architecture
+## Architecture (`plugin/OverfieldBuilder/`)
 
-| Layer | Location | Role |
+| Module | Inspiration | What It Does |
 |---|---|---|
-| **Desktop Studio Companion** | `builder_server.py`, `ui/` | 9-tab visual studio: Pack Overview, Story Chapters, Quests & Steps, Dialogue Trees (+ Interactive Simulator), NPCs & Shops, 2D Area Map, Dungeons & Stages, Systems & Fixes, Validate & Client Patch Builder |
-| **3D Builder Client Plugin** | `plugin/OverfieldBuilder/` | BepInEx 6 IL2CPP plugin (`OverfieldBuilder.dll` v2.1): Free-Cam Fly Mode (`F6`), 3D Raycast Placement (`F7`), YooAsset Prefab Spawner, 3D Transform Gizmo (`1`/`2`/`3` Move/Rotate/Scale + Arrow nudge + `Ctrl+Z` Undo), and bi-directional Live Bridge (`📍 3D Cam` teleport) |
-| **Pack & Patch Output** | `Server/packs/<pack>/` & `Server/patch/` | Validates packs against Rozefield's `server/game/packs.py` and compiles modified tables & strings into `pbstaticconfigure.bundle` + YooAsset manifest |
+| **`HikariCore.cs`** | **Snowdrop ECS & Live Hot-Reload** | Modular `HikariEntity` composed of toggleable/drag-drop Components (`Transform`, `Asset`, `Collider`, `Animation`, `Action`, `Dialogue`) + `FileSystemWatcher` **Live Hot-Reload** on `H:\Backup\Server\packs\<pack>\hikari_scenes\` (state-preserving in-memory reload with zero restart) + 1-click export to Rozefield `areas/`, `npcs/`, `dialogue/` |
+| **`BlenderGizmoController.cs`** | **Blender Modal 3D Transforms** | `G` (Move), `R` (Rotate), `S` (Scale) with live mouse movement, `X/Y/Z` axis lock (highlights active RGB 3D axis), `Ctrl` snap (`0.5m` / `15°` / `0.25`), `Shift` precision, `LMB` confirm, `RMB/Esc` cancel, `Shift+D` duplicate, `F` focus camera, and `Ctrl+Z` Undo stack |
+| **`BuilderPlugin.cs`** | **CryEngine WYSIWYP + UE5 Docks** | Full native multi-pane Engine UI: **Top Bar** (`+ New Empty Map` offline, `Save & Export`, `Hot-Reload: ON`, `Play Test Ctrl+G`), **Left Scene Hierarchy**, **Right Snowdrop Component Inspector** (live Collider toggle + inline Dialogue writer), and **Bottom Drag-and-Drop Library** (`Props`, `NPCs`, `Animations`, `Actions`, `Dialogues`, `YooAsset Prefab Spawner`) |
 
 ---
 
-## Quick Start
+## Quick Start (Zero Web Wrapper!)
 
-1. Start your **Rozefield Server** first.
-2. Double-click **`Overfield Builder.bat`** (opens the Desktop Studio at `http://127.0.0.1:8787`).
-3. Click **`🎮 Launch 3D Builder`** in the top bar to launch the isolated 3D Builder Client (`Client/launcher.exe`).
-4. In-game hotkeys:
-   - **`F10`** — Toggle HikariEngine 3D Builder HUD
-   - **`F6`** — Toggle Free-Cam Fly Mode (`WASD` + `Space`/`Ctrl` + `Shift` 3× boost + Right-Mouse look)
-   - **`F7`** — Place selected type (NPC / Monster / Chest / Trigger / Entry) or YooAsset Prefab at 3D crosshair & push live to Desktop Studio
-   - **`1` / `2` / `3`** — Switch 3D Transform Gizmo mode (Move / Rotate / Scale)
-   - **`Arrow Keys` / `PgUp` / `PgDn`** — Nudge selected 3D object; **`Ctrl+Z`** — Undo
+1. Double-click **`HikariEngine.bat`** (launches `Client\launcher.exe` directly — works **100% offline** with no server or browser needed!).
+2. Click **`+ New Empty Map`** in the top bar for an instant clean lit 3D scene.
+3. **Drag & Drop** any **Prop** or **NPC** from the bottom Library into the 3D viewport:
+   - Press **`G`** (Move), **`R`** (Rotate), **`S`** (Scale) + **`X`/`Y`/`Z`** to lock axis + **`Ctrl`** to snap.
+   - Toggle **`Collider: ON/OFF`** in the right Inspector.
+4. **Drag & Drop** any **Animation**, **Action**, or **Dialogue** card from the bottom Library onto the right Inspector to attach it live to the selected NPC, and type your dialogue lines directly.
+5. Press **`Ctrl+G`** (**Play Test WYSIWYP**) — move near any NPC and press **`E`** to test their dialogue live, then press **`Ctrl+G`** to return to editing.
+6. Click **`Save & Export`** to save the scene and export Rozefield-compatible pack files into `H:\Backup\Server\packs\<pack>\`.
 
 ---
 
-## Building `OverfieldBuilder.dll`
-
-Requires `.NET 6+ SDK` and BepInEx 6 IL2CPP interop assemblies:
+## Building
 
 ```powershell
 dotnet build plugin\OverfieldBuilder\OverfieldBuilder.csproj -c Release

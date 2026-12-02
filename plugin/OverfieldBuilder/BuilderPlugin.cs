@@ -1,20 +1,15 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
-using System.Net.Http;
-using System.Text;
-using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
 using Il2CppInterop.Runtime.Injection;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 using YooAsset;
 
 namespace OverfieldBuilder
 {
-    [BepInPlugin("com.rozefield.hikariengine", "HikariEngine 3D Builder", "2.1.0")]
+    [BepInPlugin("com.rozefield.hikariengine", "HikariEngine Native 3D Engine", "3.0.0")]
     public class BuilderPlugin : BasePlugin
     {
         internal static ManualLogSource LogSrc;
@@ -22,227 +17,441 @@ namespace OverfieldBuilder
         {
             LogSrc = Log;
             ClassInjector.RegisterTypeInIl2Cpp<BuilderBehaviour>();
-            var go = new GameObject("HikariEngineBuilderHost");
+            var go = new GameObject("HikariEngineHost");
             UnityEngine.Object.DontDestroyOnLoad(go);
             go.hideFlags = HideFlags.HideAndDontSave;
             go.AddComponent<BuilderBehaviour>();
-            Log.LogInfo("HikariEngine 3D Builder v2.1 loaded! F10=HUD | F6=Free-Cam | F7=Place & Push | 1/2/3=Move/Rot/Scale | Ctrl+Z=Undo");
+            Log.LogInfo("HikariEngine v3.0 Native 3D Engine loaded! F10=UI | F6=Free-Cam | G/R/S=Blender Transform | Ctrl+G=Play Test");
         }
     }
 
-    internal struct UndoEntry
+    internal struct LibraryItem
     {
-        public GameObject Target;
-        public Vector3 Pos;
-        public Quaternion Rot;
-        public Vector3 Scale;
+        public string Category; // Props | NPCs | Animations | Actions | Dialogues
+        public string Label;
+        public string Kind;     // prop | npc | spawn | chest | trigger | entry | anim | action | dialogue
+        public int DefaultId;
+        public string AssetOrValue;
+        public Color Tint;
     }
 
     public class BuilderBehaviour : MonoBehaviour
     {
         public BuilderBehaviour(IntPtr ptr) : base(ptr) { }
 
-        private const string BridgeUrl = "http://127.0.0.1:8787";
-        private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        private readonly SnowdropHotReload _hotReload = new SnowdropHotReload();
+        private readonly BlenderGizmoController _gizmo = new BlenderGizmoController();
+        private readonly List<HikariEntity> _entities = new List<HikariEntity>();
 
-        private bool _hudOpen = true;
+        private bool _uiVisible = true;
+        private bool _playMode = false; // CryEngine WYSIWYP Play-In-Editor
         private bool _freeCam = false;
         private float _yaw, _pitch;
         private Vector3 _camPos;
         private float _flySpeed = 12f;
 
-        private readonly string[] _kinds = { "npc", "spawn", "chest", "trigger", "entry" };
-        private int _kindIdx = 0;
-        private string _targetIdStr = "90001";
-        private string _countStr = "3";
-        private string _radiusStr = "250";
-        private string _sceneIdStr = "1";
-        private string _prefabPath = "";
-        private string _status = "Connecting to HikariEngine Studio (127.0.0.1:8787)...";
-        private bool _connected = false;
-        private string _activePack = "";
-
-        private float _hbTimer = 0f;
-        private Vector3? _pendingTeleport = null;
-        private string _pendingSpawnAsset = null;
-        private bool _pendingNewScene = false;
-        private GameObject _sandboxRoot = null;
-
-        // 3D Placed Objects + Transform Gizmo + Undo
-        private readonly List<GameObject> _placed = new List<GameObject>();
         private int _selIdx = -1;
-        private int _gizmoMode = 0; // 0 = Move, 1 = Rotate, 2 = Scale
-        private float _stepAmt = 0.25f;
-        private readonly Stack<UndoEntry> _undo = new Stack<UndoEntry>();
-        private GameObject _gizmoRoot;
+        private int _sceneId = 1;
+        private string _packInput = "my_hikari_world";
+        private string _sceneInput = "new_map_1";
+        private string _customPrefabInput = "";
+        private string _searchInput = "";
+        private string _status = "Ready — Click 'New Empty Map' to start building offline!";
 
-        private Rect _winRect = new Rect(16, 16, 344, 620);
+        // Library tabs & Drag-and-Drop state
+        private readonly string[] _libTabs = { "Props", "NPCs", "Animations", "Actions", "Dialogues" };
+        private int _libTab = 0;
+        private readonly List<LibraryItem> _library = new List<LibraryItem>();
+        private LibraryItem? _dragging = null;
+        private Vector2 _hierScroll, _inspScroll, _libScroll;
+
+        // Play-Mode Live Dialogue Runner
+        private HikariEntity _talkingNpc = null;
+        private int _talkLineIdx = 0;
+
+        private GameObject _sandboxRoot;
+
+        private void Awake()
+        {
+            BuildDefaultLibrary();
+            _hotReload.StartWatching(_packInput, _sceneInput);
+        }
+
+        private void OnDestroy() => _hotReload.Dispose();
+
+        private void BuildDefaultLibrary()
+        {
+            // Props & World Primitives / OverField YooAsset Prefabs
+            _library.Add(new LibraryItem { Category = "Props", Label = "Floor Block", Kind = "prop", DefaultId = 0, AssetOrValue = "PRIM:Cube:4,0.4,4", Tint = new Color(0.45f, 0.50f, 0.58f) });
+            _library.Add(new LibraryItem { Category = "Props", Label = "Wall Panel", Kind = "prop", DefaultId = 0, AssetOrValue = "PRIM:Cube:4,3,0.4", Tint = new Color(0.62f, 0.66f, 0.72f) });
+            _library.Add(new LibraryItem { Category = "Props", Label = "Pillar", Kind = "prop", DefaultId = 0, AssetOrValue = "PRIM:Cylinder:0.8,3.5,0.8", Tint = new Color(0.75f, 0.72f, 0.66f) });
+            _library.Add(new LibraryItem { Category = "Props", Label = "Treasure Chest", Kind = "chest", DefaultId = 2002, AssetOrValue = "PRIM:Cube:1.1,0.8,0.8", Tint = new Color(0.95f, 0.74f, 0.16f) });
+            _library.Add(new LibraryItem { Category = "Props", Label = "Monster Spawn", Kind = "spawn", DefaultId = 1001, AssetOrValue = "PRIM:Capsule:0.9,1.2,0.9", Tint = new Color(0.92f, 0.28f, 0.34f) });
+            _library.Add(new LibraryItem { Category = "Props", Label = "Trigger Zone", Kind = "trigger", DefaultId = 900012, AssetOrValue = "PRIM:Sphere:2.5,2.5,2.5", Tint = new Color(0.60f, 0.36f, 0.95f) });
+            _library.Add(new LibraryItem { Category = "Props", Label = "Map Entry Point", Kind = "entry", DefaultId = 0, AssetOrValue = "PRIM:Cylinder:1.2,0.2,1.2", Tint = new Color(0.18f, 0.84f, 0.48f) });
+
+            // NPCs (drag into 3D scene)
+            _library.Add(new LibraryItem { Category = "NPCs", Label = "Mira (Scout)", Kind = "npc", DefaultId = 90001, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.08f, 0.78f, 0.86f) });
+            _library.Add(new LibraryItem { Category = "NPCs", Label = "Shopkeeper NPC", Kind = "npc", DefaultId = 90002, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.20f, 0.68f, 0.96f) });
+            _library.Add(new LibraryItem { Category = "NPCs", Label = "Quest Giver NPC", Kind = "npc", DefaultId = 90003, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.95f, 0.62f, 0.20f) });
+            _library.Add(new LibraryItem { Category = "NPCs", Label = "Guard NPC", Kind = "npc", DefaultId = 90004, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.45f, 0.82f, 0.55f) });
+
+            // Snowdrop Drag-Drop Animations (drop onto Inspector / NPC)
+            foreach (var clip in new[] { "Idle", "Wave", "Talk", "Sit", "Cheer", "Walk", "Run", "Attack" })
+                _library.Add(new LibraryItem { Category = "Animations", Label = clip, Kind = "anim", AssetOrValue = clip, Tint = new Color(0.30f, 0.72f, 0.95f) });
+
+            // Snowdrop Drag-Drop Actions / Behaviors (drop onto Inspector / NPC)
+            foreach (var act in new[] { "Stand", "Patrol", "Shop", "QuestGiver", "TriggerZone", "Teleport" })
+                _library.Add(new LibraryItem { Category = "Actions", Label = act, Kind = "action", AssetOrValue = act, Tint = new Color(0.92f, 0.60f, 0.22f) });
+
+            // Snowdrop Drag-Drop Dialogue Presets (drop onto Inspector / NPC)
+            _library.Add(new LibraryItem { Category = "Dialogues", Label = "Greeting Dialogue", Kind = "dialogue", DefaultId = 900011, AssetOrValue = "Welcome to our new realm, Captain!", Tint = new Color(0.55f, 0.42f, 0.92f) });
+            _library.Add(new LibraryItem { Category = "Dialogues", Label = "Quest Intro Dialogue", Kind = "dialogue", DefaultId = 900012, AssetOrValue = "Monsters appeared past the bridge. Can you help?", Tint = new Color(0.55f, 0.42f, 0.92f) });
+            _library.Add(new LibraryItem { Category = "Dialogues", Label = "Shop Welcome", Kind = "dialogue", DefaultId = 900013, AssetOrValue = "Take a look at my finest gear and supplies!", Tint = new Color(0.55f, 0.42f, 0.92f) });
+        }
+
+        private HikariEntity Selected => (_selIdx >= 0 && _selIdx < _entities.Count) ? _entities[_selIdx] : null;
 
         private void Update()
         {
-            if (Input.GetKeyDown(KeyCode.F10)) _hudOpen = !_hudOpen;
-            if (Input.GetKeyDown(KeyCode.F6)) ToggleFreeCam();
-            if (Input.GetKeyDown(KeyCode.F7)) PlaceAtCrosshair();
-
-            // Gizmo mode shortcuts when HUD open
-            if (_hudOpen && !Input.GetMouseButton(1))
+            if (Input.GetKeyDown(KeyCode.F10)) _uiVisible = !_uiVisible;
+            if ((Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) && Input.GetKeyDown(KeyCode.G))
             {
-                if (Input.GetKeyDown(KeyCode.Alpha1)) _gizmoMode = 0;
-                if (Input.GetKeyDown(KeyCode.Alpha2)) _gizmoMode = 1;
-                if (Input.GetKeyDown(KeyCode.Alpha3)) _gizmoMode = 2;
-                if ((Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) && Input.GetKeyDown(KeyCode.Z))
-                    PerformUndo();
+                _playMode = !_playMode;
+                _talkingNpc = null;
+                _status = _playMode ? "PLAY TEST (WYSIWYP): Move near any NPC & press E to talk! Ctrl+G to return." : "Returned to Editor Mode";
             }
 
-            // Arrow-key nudge for selected 3D object
-            if (_selIdx >= 0 && _selIdx < _placed.Count && _placed[_selIdx] != null)
+            // Snowdrop Live Hot-Reload check (zero restart!)
+            if (_hotReload.ConsumeHotReloadReady())
+                HotReloadSceneInPlace();
+
+            if (_playMode)
             {
-                HandleKeyboardNudge(_placed[_selIdx]);
-                SyncGizmoVisual(_placed[_selIdx]);
-            }
-            else if (_gizmoRoot != null && _gizmoRoot.activeSelf)
-            {
-                _gizmoRoot.SetActive(false);
+                UpdateFreeCam();
+                UpdatePlayModeInteract();
+                return;
             }
 
-            if (_pendingTeleport.HasValue)
-            {
-                var tp = _pendingTeleport.Value;
-                _pendingTeleport = null;
-                if (!_freeCam) ToggleFreeCam();
-                _camPos = tp + new Vector3(0f, 3.0f, -5.0f);
-                var cam = Camera.main;
-                if (cam != null)
-                {
-                    cam.transform.position = _camPos;
-                    cam.transform.LookAt(tp);
-                    _yaw = cam.transform.eulerAngles.y;
-                    _pitch = cam.transform.eulerAngles.x;
-                }
-                _status = $"Jumped 3D camera to ({(int)(tp.x * 100)}, {(int)(tp.y * 100)}, {(int)(tp.z * 100)})";
-            }
+            bool typingInText = GUIUtility.keyboardControl != 0;
 
-            if (_pendingNewScene)
-            {
-                _pendingNewScene = false;
-                CreateEmptySandboxScene();
-            }
-
-            if (!string.IsNullOrEmpty(_pendingSpawnAsset))
-            {
-                string ap = _pendingSpawnAsset;
-                _pendingSpawnAsset = null;
-                _prefabPath = ap;
-                SpawnYooPrefab(ap, GetTargetWorldPos(out _));
-            }
-
+            if (Input.GetKeyDown(KeyCode.F6) && !typingInText) ToggleFreeCam();
             if (_freeCam) UpdateFreeCam();
 
-            _hbTimer += Time.unscaledDeltaTime;
-            if (_hbTimer >= 2.0f)
+            // Blender-style modal transforms (G / R / S + X/Y/Z + Ctrl snap)
+            _gizmo.Update(Selected, !typingInText && !_dragging.HasValue);
+
+            if (!typingInText && !_gizmo.IsModalActive)
             {
-                _hbTimer = 0f;
-                SendHeartbeat();
+                if ((Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) && Input.GetKeyDown(KeyCode.Z))
+                    _status = _gizmo.PerformUndo();
+
+                if ((Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) && Input.GetKeyDown(KeyCode.D) && Selected != null)
+                {
+                    var dup = DuplicateEntity(Selected);
+                    _gizmo.BeginModal(dup, GizmoMode.Grab);
+                    _status = $"Duplicated {dup.Name} (move mouse & click to place)";
+                }
+
+                if (Input.GetKeyDown(KeyCode.F) && Selected != null && Selected.Instance != null)
+                    FocusCameraOn(Selected.Instance.transform.position);
+
+                if (Input.GetKeyDown(KeyCode.Delete) && Selected != null)
+                    DeleteSelected();
+
+                // Left-click in 3D viewport to select placed entity
+                if (Input.GetMouseButtonDown(0) && !_dragging.HasValue && IsMouseInViewport())
+                    TrySelectEntityAtMouse();
+            }
+
+            // Handle Drag-and-Drop release from Library onto 3D Viewport or Right Inspector
+            if (_dragging.HasValue && Input.GetMouseButtonUp(0))
+            {
+                CompleteDragDrop(_dragging.Value);
+                _dragging = null;
             }
         }
 
-        private void PushUndo(GameObject go)
+        private bool IsMouseInViewport()
         {
-            if (go == null) return;
-            _undo.Push(new UndoEntry { Target = go, Pos = go.transform.position, Rot = go.transform.rotation, Scale = go.transform.localScale });
+            if (!_uiVisible) return true;
+            Vector2 m = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+            return m.x > 234 && m.x < Screen.width - 324 && m.y > 46 && m.y < Screen.height - 186;
         }
 
-        private void PerformUndo()
+        private bool IsMouseInInspector()
         {
-            while (_undo.Count > 0)
+            if (!_uiVisible) return false;
+            Vector2 m = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+            return m.x >= Screen.width - 324 && m.y > 46 && m.y < Screen.height - 186;
+        }
+
+        private void CompleteDragDrop(LibraryItem item)
+        {
+            // Dropping a Component (Animation / Action / Dialogue) onto Inspector or selected entity
+            if (item.Kind == "anim" || item.Kind == "action" || item.Kind == "dialogue")
             {
-                var u = _undo.Pop();
-                if (u.Target != null)
+                var ent = Selected;
+                if (ent == null) { _status = "Select an Entity/NPC first before dropping a Component!"; return; }
+                if (item.Kind == "anim") { ent.HasAnimation = true; ent.AnimationClip = item.AssetOrValue; ent.ApplyAnimation(); _status = $"Attached Animation '{item.Label}' -> {ent.Name}"; }
+                else if (item.Kind == "action") { ent.HasAction = true; ent.ActionType = item.AssetOrValue; _status = $"Attached Action '{item.Label}' -> {ent.Name}"; }
+                else if (item.Kind == "dialogue")
                 {
-                    u.Target.transform.position = u.Pos;
-                    u.Target.transform.rotation = u.Rot;
-                    u.Target.transform.localScale = u.Scale;
-                    _status = $"Undo restored {u.Target.name}";
+                    ent.HasDialogue = true;
+                    ent.DialogueId = item.DefaultId;
+                    if (ent.Lines.Count == 0)
+                        ent.Lines.Add(new HikariDialogueLine { Speaker = ent.Name, Text = item.AssetOrValue, End = true });
+                    _status = $"Attached Dialogue '{item.Label}' -> {ent.Name}";
+                }
+                return;
+            }
+
+            // Dropping a 3D Prop / NPC / Chest / Trigger into the 3D Viewport
+            if (IsMouseInViewport() || !IsMouseInInspector())
+            {
+                Vector3 dropPos = RaycastFromMouse();
+                var ent = SpawnEntityFromItem(item, dropPos);
+                _selIdx = _entities.IndexOf(ent);
+                _status = $"Dropped {ent.Name} at ({(int)(dropPos.x * 100)}, {(int)(dropPos.y * 100)}, {(int)(dropPos.z * 100)}) — press G/R/S to transform!";
+            }
+        }
+
+        private Vector3 RaycastFromMouse()
+        {
+            var cam = Camera.main;
+            if (cam == null) return Vector3.zero;
+            Ray ray = cam.ScreenPointToRay(Input.mousePosition);
+            if (Physics.Raycast(ray, out RaycastHit hit, 200f)) return hit.point;
+            return cam.transform.position + ray.direction * 8f;
+        }
+
+        private void TrySelectEntityAtMouse()
+        {
+            var cam = Camera.main;
+            if (cam == null) return;
+            Ray ray = cam.ScreenPointToRay(Input.mousePosition);
+            if (!Physics.Raycast(ray, out RaycastHit hit, 200f) || hit.collider == null) return;
+            Transform t = hit.collider.transform;
+            for (int i = 0; i < _entities.Count; i++)
+            {
+                if (_entities[i].Instance != null && (t == _entities[i].Instance.transform || t.IsChildOf(_entities[i].Instance.transform)))
+                {
+                    _selIdx = i;
+                    _status = $"Selected {_entities[i].Name}";
                     return;
                 }
             }
-            _status = "Nothing to undo";
         }
 
-        private void HandleKeyboardNudge(GameObject go)
+        private HikariEntity SpawnEntityFromItem(LibraryItem item, Vector3 pos)
         {
-            float d = _stepAmt;
-            if (Input.GetKeyDown(KeyCode.RightArrow)) ApplyTransformDelta(go, new Vector3(d, 0, 0));
-            else if (Input.GetKeyDown(KeyCode.LeftArrow)) ApplyTransformDelta(go, new Vector3(-d, 0, 0));
-            else if (Input.GetKeyDown(KeyCode.UpArrow)) ApplyTransformDelta(go, new Vector3(0, 0, d));
-            else if (Input.GetKeyDown(KeyCode.DownArrow)) ApplyTransformDelta(go, new Vector3(0, 0, -d));
-            else if (Input.GetKeyDown(KeyCode.PageUp)) ApplyTransformDelta(go, new Vector3(0, d, 0));
-            else if (Input.GetKeyDown(KeyCode.PageDown)) ApplyTransformDelta(go, new Vector3(0, -d, 0));
-        }
-
-        private void ApplyTransformDelta(GameObject go, Vector3 v)
-        {
-            if (go == null) return;
-            PushUndo(go);
-            if (_gizmoMode == 0) go.transform.position += v;
-            else if (_gizmoMode == 1) go.transform.Rotate(v.z * 60f, v.x * 60f, v.y * 60f, Space.World);
-            else go.transform.localScale = Vector3.Max(Vector3.one * 0.05f, go.transform.localScale + v);
-        }
-
-        private void SyncGizmoVisual(GameObject target)
-        {
-            if (_gizmoRoot == null)
+            var ent = new HikariEntity
             {
-                _gizmoRoot = new GameObject("HikariGizmoAxes");
-                UnityEngine.Object.DontDestroyOnLoad(_gizmoRoot);
-                MakeAxis(_gizmoRoot.transform, "AxisX", new Vector3(0.6f, 0, 0), new Vector3(1.2f, 0.05f, 0.05f), Color.red);
-                MakeAxis(_gizmoRoot.transform, "AxisY", new Vector3(0, 0.6f, 0), new Vector3(0.05f, 1.2f, 0.05f), Color.green);
-                MakeAxis(_gizmoRoot.transform, "AxisZ", new Vector3(0, 0, 0.6f), new Vector3(0.05f, 0.05f, 1.2f), Color.blue);
-            }
-            _gizmoRoot.SetActive(true);
-            _gizmoRoot.transform.position = target.transform.position;
+                Name = $"{item.Label} {_entities.Count + 1}",
+                Kind = item.Kind,
+                TargetId = item.DefaultId > 0 ? item.DefaultId : 90001 + _entities.Count,
+                PrefabPath = item.AssetOrValue,
+                Pos = pos,
+                RotEuler = Vector3.zero,
+                Scale = Vector3.one,
+                HasCollider = item.Kind != "trigger",
+                HasAnimation = item.Kind == "npc",
+                HasAction = item.Kind == "npc" || item.Kind == "trigger",
+                ActionType = item.Kind == "trigger" ? "TriggerZone" : "Stand",
+                HasDialogue = item.Kind == "npc",
+                DialogueId = 900011 + _entities.Count,
+            };
+            if (ent.HasDialogue)
+                ent.Lines.Add(new HikariDialogueLine { Speaker = ent.Name, Text = "Hello, Captain! Edit my dialogue in the Inspector.", End = true });
+
+            BuildInstanceForEntity(ent, item.Tint);
+            _entities.Add(ent);
+            return ent;
         }
 
-        private static void MakeAxis(Transform parent, string name, Vector3 localPos, Vector3 scale, Color col)
+        private void BuildInstanceForEntity(HikariEntity ent, Color fallbackTint)
         {
-            var c = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            c.name = name;
-            var colComp = c.GetComponent<Collider>();
-            if (colComp != null) UnityEngine.Object.Destroy(colComp);
-            c.transform.SetParent(parent, false);
-            c.transform.localPosition = localPos;
-            c.transform.localScale = scale;
-            var r = c.GetComponent<Renderer>();
-            if (r != null && r.material != null) r.material.color = col;
-        }
+            if (ent.Instance != null) UnityEngine.Object.Destroy(ent.Instance);
+            GameObject go = null;
 
-        private GameObject SpawnYooPrefab(string assetPath, Vector3 worldPos)
-        {
-            if (!string.IsNullOrWhiteSpace(assetPath))
+            if (!string.IsNullOrWhiteSpace(ent.PrefabPath) && !ent.PrefabPath.StartsWith("PRIM:"))
             {
                 try
                 {
-                    var handle = YooAssets.LoadAssetSync<GameObject>(assetPath.Trim());
-                    if (handle != null && handle.AssetObject != null)
+                    var h = YooAssets.LoadAssetSync<GameObject>(ent.PrefabPath.Trim());
+                    var prefab = h?.AssetObject?.TryCast<GameObject>();
+                    if (prefab != null) go = UnityEngine.Object.Instantiate(prefab, ent.Pos, Quaternion.Euler(ent.RotEuler));
+                }
+                catch { }
+            }
+
+            if (go == null)
+            {
+                PrimitiveType pt = PrimitiveType.Cube;
+                Vector3 defScale = Vector3.one;
+                if (ent.PrefabPath.StartsWith("PRIM:"))
+                {
+                    var parts = ent.PrefabPath.Split(':');
+                    if (parts.Length >= 2 && Enum.TryParse(parts[1], out PrimitiveType parsed)) pt = parsed;
+                    if (parts.Length >= 3)
                     {
-                        var prefab = handle.AssetObject.TryCast<GameObject>();
-                        if (prefab != null)
-                        {
-                            var inst = UnityEngine.Object.Instantiate(prefab, worldPos, Quaternion.identity);
-                            inst.name = $"HikariPrefab_{_placed.Count + 1}";
-                            _placed.Add(inst);
-                            _selIdx = _placed.Count - 1;
-                            _status = $"Spawned YooAsset prefab: {assetPath}";
-                            return inst;
-                        }
+                        var sc = parts[2].Split(',');
+                        if (sc.Length == 3 &&
+                            float.TryParse(sc[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sx) &&
+                            float.TryParse(sc[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sy) &&
+                            float.TryParse(sc[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sz))
+                            defScale = new Vector3(sx, sy, sz);
                     }
                 }
-                catch (Exception ex)
+                go = GameObject.CreatePrimitive(pt);
+                if (ent.Scale == Vector3.one) ent.Scale = defScale;
+                go.transform.position = ent.Pos + Vector3.up * (ent.Scale.y * 0.5f);
+                ent.Pos = go.transform.position;
+                var r = go.GetComponent<Renderer>();
+                if (r != null && r.material != null) r.material.color = fallbackTint;
+            }
+
+            go.name = $"Hikari_{ent.Name}";
+            ent.Instance = go;
+            ent.ApplyToInstance();
+        }
+
+        private HikariEntity DuplicateEntity(HikariEntity src)
+        {
+            src.SyncFromInstance();
+            var dup = new HikariEntity
+            {
+                Name = src.Name + " Copy",
+                Kind = src.Kind,
+                TargetId = src.TargetId + 1,
+                PrefabPath = src.PrefabPath,
+                Pos = src.Pos + new Vector3(1f, 0f, 0f),
+                RotEuler = src.RotEuler,
+                Scale = src.Scale,
+                HasCollider = src.HasCollider,
+                HasAnimation = src.HasAnimation,
+                AnimationClip = src.AnimationClip,
+                HasAction = src.HasAction,
+                ActionType = src.ActionType,
+                ActionRadius = src.ActionRadius,
+                ActionCount = src.ActionCount,
+                HasDialogue = src.HasDialogue,
+                DialogueId = src.DialogueId + 1,
+            };
+            foreach (var l in src.Lines) dup.Lines.Add(new HikariDialogueLine { Speaker = l.Speaker, Text = l.Text, End = l.End });
+            Color tint = Color.cyan;
+            var sr = src.Instance?.GetComponent<Renderer>();
+            if (sr != null && sr.material != null) tint = sr.material.color;
+            BuildInstanceForEntity(dup, tint);
+            _entities.Add(dup);
+            _selIdx = _entities.Count - 1;
+            return dup;
+        }
+
+        private void DeleteSelected()
+        {
+            var e = Selected;
+            if (e == null) return;
+            if (e.Instance != null) UnityEngine.Object.Destroy(e.Instance);
+            _entities.RemoveAt(_selIdx);
+            _selIdx = Math.Min(_selIdx, _entities.Count - 1);
+            _status = $"Deleted {e.Name}";
+        }
+
+        private void HotReloadSceneInPlace()
+        {
+            var loaded = _hotReload.LoadScene();
+            var byUid = new Dictionary<string, HikariEntity>();
+            foreach (var e in _entities) byUid[e.Uid] = e;
+
+            var nextList = new List<HikariEntity>();
+            foreach (var ne in loaded)
+            {
+                if (byUid.TryGetValue(ne.Uid, out var existing) && existing.Instance != null)
                 {
-                    BuilderPlugin.LogSrc?.LogWarning($"YooAsset load failed for {assetPath}: {ex.Message}");
+                    existing.Name = ne.Name;
+                    existing.Pos = ne.Pos; existing.RotEuler = ne.RotEuler; existing.Scale = ne.Scale;
+                    existing.HasCollider = ne.HasCollider;
+                    existing.HasAnimation = ne.HasAnimation; existing.AnimationClip = ne.AnimationClip;
+                    existing.HasAction = ne.HasAction; existing.ActionType = ne.ActionType;
+                    existing.HasDialogue = ne.HasDialogue; existing.DialogueId = ne.DialogueId; existing.Lines = ne.Lines;
+                    existing.ApplyToInstance();
+                    nextList.Add(existing);
+                    byUid.Remove(ne.Uid);
+                }
+                else
+                {
+                    BuildInstanceForEntity(ne, new Color(0.15f, 0.78f, 0.86f));
+                    nextList.Add(ne);
                 }
             }
-            return null;
+            foreach (var removed in byUid.Values) if (removed.Instance != null) UnityEngine.Object.Destroy(removed.Instance);
+            _entities.Clear();
+            _entities.AddRange(nextList);
+            if (_selIdx >= _entities.Count) _selIdx = _entities.Count - 1;
+            _status = $"[Snowdrop Hot-Reload] {_hotReload.LastEvent}";
+        }
+
+        private void CreateEmptyMap()
+        {
+            try
+            {
+                if (_sandboxRoot != null) UnityEngine.Object.Destroy(_sandboxRoot);
+                foreach (var cv in UnityEngine.Object.FindObjectsOfType<GameObject>())
+                {
+                    if (cv == null || cv.name.StartsWith("Hikari")) continue;
+                    string n = cv.name.ToLowerInvariant();
+                    if (n.Contains("canvas") || n.Contains("uiroot") || n.Contains("login") || n.Contains("splash") || n.Contains("tip"))
+                        cv.SetActive(false);
+                }
+
+                _sandboxRoot = new GameObject("HikariSandboxWorld");
+                UnityEngine.Object.DontDestroyOnLoad(_sandboxRoot);
+
+                var ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
+                ground.name = "HikariSandboxGround";
+                ground.transform.SetParent(_sandboxRoot.transform, false);
+                ground.transform.localScale = new Vector3(15f, 1f, 15f);
+                var gr = ground.GetComponent<Renderer>();
+                if (gr != null && gr.material != null) gr.material.color = new Color(0.22f, 0.26f, 0.32f, 1f);
+
+                var sun = new GameObject("HikariSandboxSun");
+                sun.transform.SetParent(_sandboxRoot.transform, false);
+                sun.transform.rotation = Quaternion.Euler(48f, -35f, 0f);
+                var lt = sun.AddComponent<Light>();
+                lt.type = LightType.Directional; lt.intensity = 1.2f;
+
+                var cam = Camera.main;
+                if (cam == null)
+                {
+                    var cg = new GameObject("HikariCamera"); cg.tag = "MainCamera";
+                    cg.transform.SetParent(_sandboxRoot.transform, false);
+                    cam = cg.AddComponent<Camera>();
+                }
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = new Color(0.10f, 0.13f, 0.18f, 1f);
+                cam.transform.position = new Vector3(0f, 7f, -14f);
+                cam.transform.LookAt(Vector3.zero);
+                if (!_freeCam) ToggleFreeCam();
+                _camPos = cam.transform.position;
+                _yaw = cam.transform.eulerAngles.y;
+                _pitch = cam.transform.eulerAngles.x;
+
+                _status = "Empty 3D Map ready! Drag & drop Assets or NPCs from the bottom Library into the scene.";
+            }
+            catch (Exception ex) { _status = $"Empty Map err: {ex.Message}"; }
+        }
+
+        private void FocusCameraOn(Vector3 target)
+        {
+            var cam = Camera.main;
+            if (cam == null) return;
+            if (!_freeCam) ToggleFreeCam();
+            _camPos = target + new Vector3(0f, 3f, -6f);
+            cam.transform.position = _camPos;
+            cam.transform.LookAt(target);
+            _yaw = cam.transform.eulerAngles.y;
+            _pitch = cam.transform.eulerAngles.x;
         }
 
         private void ToggleFreeCam()
@@ -256,11 +465,6 @@ namespace OverfieldBuilder
                 var e = cam.transform.eulerAngles;
                 _yaw = e.y;
                 _pitch = e.x > 180f ? e.x - 360f : e.x;
-                _status = "Free-Cam ON (WASD + Space/Ctrl + Right-Mouse look)";
-            }
-            else
-            {
-                _status = "Free-Cam OFF";
             }
         }
 
@@ -287,317 +491,228 @@ namespace OverfieldBuilder
             cam.transform.rotation = rot;
         }
 
-        private Vector3 GetTargetWorldPos(out int rotY)
+        private void UpdatePlayModeInteract()
         {
-            rotY = 0;
-            var cam = Camera.main;
-            if (cam == null) return Vector3.zero;
-            rotY = ((int)cam.transform.eulerAngles.y % 360 + 360) % 360;
-            Ray ray = new Ray(cam.transform.position, cam.transform.forward);
-            if (Physics.Raycast(ray, out RaycastHit hit, 120f))
-                return hit.point;
-            return cam.transform.position + cam.transform.forward * 6f;
-        }
-
-        private void PlaceAtCrosshair()
-        {
-            Vector3 wp = GetTargetWorldPos(out int rotY);
-            string kind = _kinds[_kindIdx];
-            int.TryParse(_targetIdStr, out int tid);
-            int.TryParse(_radiusStr, out int rad);
-
-            GameObject go = SpawnYooPrefab(_prefabPath, wp);
-            if (go == null)
+            if (Input.GetKeyDown(KeyCode.E) || Input.GetKeyDown(KeyCode.F))
             {
-                try
+                if (_talkingNpc != null)
                 {
-                    go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-                    go.name = $"{kind}_{tid}";
-                    go.transform.position = wp + Vector3.up * 0.45f;
-                    go.transform.localScale = kind == "trigger" ? Vector3.one * Math.Max(1f, rad / 100f) : Vector3.one * 0.65f;
-                    var col = go.GetComponent<Collider>();
-                    if (col != null) UnityEngine.Object.Destroy(col);
-                    var rend = go.GetComponent<Renderer>();
-                    if (rend != null && rend.material != null)
-                    {
-                        rend.material.color = kind switch
-                        {
-                            "npc" => new Color(0.08f, 0.78f, 0.85f, 1f),
-                            "spawn" => new Color(0.95f, 0.30f, 0.36f, 1f),
-                            "chest" => new Color(0.96f, 0.75f, 0.16f, 1f),
-                            "trigger" => new Color(0.60f, 0.38f, 0.96f, 0.45f),
-                            _ => new Color(0.20f, 0.85f, 0.50f, 1f),
-                        };
-                    }
-                    _placed.Add(go);
-                    _selIdx = _placed.Count - 1;
+                    _talkLineIdx++;
+                    if (_talkLineIdx >= _talkingNpc.Lines.Count) { _talkingNpc = null; _talkLineIdx = 0; }
+                    return;
                 }
-                catch { }
-            }
-            PushCoordsToStudio(wp, rotY);
-        }
-
-        private void PushCoordsToStudio(Vector3 wp, int rotY)
-        {
-            int sx = Mathf.RoundToInt(wp.x * 100f);
-            int sy = Mathf.RoundToInt(wp.y * 100f);
-            int sz = Mathf.RoundToInt(wp.z * 100f);
-            string kind = _kinds[_kindIdx];
-            int.TryParse(_targetIdStr, out int tid);
-            int.TryParse(_countStr, out int cnt);
-            int.TryParse(_radiusStr, out int rad);
-            int.TryParse(_sceneIdStr, out int sid);
-
-            string json = $"{{\"kind\":\"{kind}\",\"target_id\":{tid},\"count\":{cnt},\"radius\":{rad},\"scene_id\":{sid},\"rot\":{rotY},\"pos\":{{\"x\":{sx},\"y\":{sy},\"z\":{sz}}}}}";
-            _status = $"Pushing {kind} #{tid} ({sx}, {sy}, {sz})...";
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var resp = await Http.PostAsync($"{BridgeUrl}/api/live/place", new StringContent(json, Encoding.UTF8, "application/json"));
-                    _status = resp.IsSuccessStatusCode ? $"Saved {kind} #{tid} ({sx},{sy},{sz}) to Studio!" : $"Studio error {(int)resp.StatusCode}";
-                }
-                catch (Exception ex) { _status = $"Studio offline: {ex.Message}"; }
-            });
-        }
-
-        private void CreateEmptySandboxScene()
-        {
-            try
-            {
-                if (_sandboxRoot != null) UnityEngine.Object.Destroy(_sandboxRoot);
-                // Hide blocking title/error UI canvases so the user gets a clean empty 3D viewport offline
-                foreach (var cv in UnityEngine.Object.FindObjectsOfType<GameObject>())
-                {
-                    if (cv == null || cv.name.StartsWith("Hikari")) continue;
-                    string n = cv.name.ToLowerInvariant();
-                    if (n.Contains("canvas") || n.Contains("uiroot") || n.Contains("login") || n.Contains("splash") || n.Contains("tip"))
-                        cv.SetActive(false);
-                }
-
-                _sandboxRoot = new GameObject("HikariSandboxWorld");
-                UnityEngine.Object.DontDestroyOnLoad(_sandboxRoot);
-
-                // Ground plane (100m x 100m) with collider so raycast placement works immediately
-                var ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
-                ground.name = "HikariSandboxGround";
-                ground.transform.SetParent(_sandboxRoot.transform, false);
-                ground.transform.position = Vector3.zero;
-                ground.transform.localScale = new Vector3(12f, 1f, 12f);
-                var gr = ground.GetComponent<Renderer>();
-                if (gr != null && gr.material != null) gr.material.color = new Color(0.24f, 0.28f, 0.34f, 1f);
-
-                // Clean directional sunlight
-                var lightGo = new GameObject("HikariSandboxSun");
-                lightGo.transform.SetParent(_sandboxRoot.transform, false);
-                lightGo.transform.rotation = Quaternion.Euler(48f, -35f, 0f);
-                var lt = lightGo.AddComponent<Light>();
-                lt.type = LightType.Directional;
-                lt.intensity = 1.15f;
-
-                // Ensure a clean active Main Camera positioned over the empty map
                 var cam = Camera.main;
-                if (cam == null)
+                if (cam == null) return;
+                HikariEntity best = null; float bestDist = 6f;
+                foreach (var e in _entities)
                 {
-                    var camGo = new GameObject("HikariSandboxCamera");
-                    camGo.tag = "MainCamera";
-                    camGo.transform.SetParent(_sandboxRoot.transform, false);
-                    cam = camGo.AddComponent<Camera>();
+                    if (!e.HasDialogue || e.Lines.Count == 0 || e.Instance == null) continue;
+                    float d = Vector3.Distance(cam.transform.position, e.Instance.transform.position);
+                    if (d < bestDist) { bestDist = d; best = e; }
                 }
-                cam.clearFlags = CameraClearFlags.SolidColor;
-                cam.backgroundColor = new Color(0.11f, 0.14f, 0.20f, 1f);
-                cam.transform.position = new Vector3(0f, 6f, -12f);
-                cam.transform.LookAt(Vector3.zero);
-                if (!_freeCam) ToggleFreeCam();
-                _camPos = cam.transform.position;
-                _yaw = cam.transform.eulerAngles.y;
-                _pitch = cam.transform.eulerAngles.x;
-
-                _status = "Empty 3D Sandbox Map created (Offline Mode)!";
+                if (best != null) { _talkingNpc = best; _talkLineIdx = 0; }
             }
-            catch (Exception ex)
-            {
-                _status = $"Sandbox error: {ex.Message}";
-            }
-        }
-
-        private void ToggleCollider(GameObject go)
-        {
-            if (go == null) return;
-            var cols = go.GetComponentsInChildren<Collider>(true);
-            if (cols != null && cols.Length > 0)
-            {
-                bool nextState = !cols[0].enabled;
-                foreach (var c in cols) if (c != null) c.enabled = nextState;
-                _status = $"{go.name}: Collider {(nextState ? "ON" : "OFF")}";
-            }
-            else
-            {
-                var bc = go.AddComponent<BoxCollider>();
-                bc.enabled = true;
-                _status = $"{go.name}: Added BoxCollider (ON)";
-            }
-        }
-
-        private void ClearPlaced()
-        {
-            foreach (var m in _placed) if (m != null) UnityEngine.Object.Destroy(m);
-            _placed.Clear();
-            _selIdx = -1;
-            _undo.Clear();
-            _status = "Cleared placed 3D objects";
-        }
-
-        private void SendHeartbeat()
-        {
-            var cam = Camera.main;
-            Vector3 p = cam != null ? cam.transform.position : Vector3.zero;
-            int sx = Mathf.RoundToInt(p.x * 100f), sy = Mathf.RoundToInt(p.y * 100f), sz = Mathf.RoundToInt(p.z * 100f);
-            int rotY = cam != null ? (((int)cam.transform.eulerAngles.y % 360 + 360) % 360) : 0;
-            string sname = SceneManager.GetActiveScene().name ?? "";
-            int.TryParse(_sceneIdStr, out int sid);
-            string json = $"{{\"scene_id\":{sid},\"scene_name\":\"{sname.Replace("\"", "")}\",\"rot\":{rotY},\"freecam\":{(_freeCam ? "true" : "false")},\"pos\":{{\"x\":{sx},\"y\":{sy},\"z\":{sz}}}}}";
-
-            Task.Run(async () =>
-            {
-                try
-                {
-                    var resp = await Http.PostAsync($"{BridgeUrl}/api/live/heartbeat", new StringContent(json, Encoding.UTF8, "application/json"));
-                    if (!resp.IsSuccessStatusCode) { _connected = false; return; }
-                    string body = await resp.Content.ReadAsStringAsync();
-                    bool wasConn = _connected;
-                    _connected = true;
-                    if (!wasConn) _status = "Connected to HikariEngine Studio!";
-                    if (body.Contains("\"new_scene\"")) _pendingNewScene = true;
-                    if (body.Contains("\"teleport\""))
-                    {
-                        _pendingTeleport = new Vector3(ExtractNum(body, "\"x\"") / 100f, ExtractNum(body, "\"y\"") / 100f, ExtractNum(body, "\"z\"") / 100f);
-                    }
-                    if (body.Contains("\"spawn_prefab\""))
-                    {
-                        string ap = ExtractStr(body, "\"asset\"");
-                        if (!string.IsNullOrEmpty(ap)) _pendingSpawnAsset = ap;
-                    }
-                    string apack = ExtractStr(body, "\"active_pack\"");
-                    if (apack != null) _activePack = apack;
-                }
-                catch { _connected = false; }
-            });
-        }
-
-        private static string ExtractStr(string s, string key)
-        {
-            int i = s.IndexOf(key, StringComparison.Ordinal);
-            if (i < 0) return null;
-            int q1 = s.IndexOf('"', i + key.Length + 1);
-            int q2 = q1 >= 0 ? s.IndexOf('"', q1 + 1) : -1;
-            return (q1 >= 0 && q2 > q1) ? s.Substring(q1 + 1, q2 - q1 - 1) : null;
-        }
-
-        private static float ExtractNum(string s, string key)
-        {
-            int i = s.IndexOf(key, StringComparison.Ordinal);
-            if (i < 0) return 0f;
-            int c = s.IndexOf(':', i + key.Length);
-            if (c < 0) return 0f;
-            int j = c + 1;
-            while (j < s.Length && (s[j] == ' ' || s[j] == '\t')) j++;
-            int k = j;
-            while (k < s.Length && (char.IsDigit(s[k]) || s[k] == '-' || s[k] == '.')) k++;
-            float.TryParse(s.Substring(j, k - j), NumberStyles.Float, CultureInfo.InvariantCulture, out float v);
-            return v;
         }
 
         private void OnGUI()
         {
-            if (_freeCam)
+            if (_playMode) { DrawPlayModeHUD(); return; }
+            if (!_uiVisible) return;
+
+            float sw = Screen.width, sh = Screen.height;
+            DrawTopBar(sw);
+            DrawHierarchyDock(sh);
+            DrawInspectorDock(sw, sh);
+            DrawLibraryDock(sw, sh);
+
+            // Blender Modal Transform Banner
+            if (_gizmo.IsModalActive)
+                GUI.Box(new Rect(sw * 0.5f - 280, 54, 560, 28), _gizmo.StatusHint);
+
+            // Floating Drag-and-Drop Ghost Badge
+            if (_dragging.HasValue)
             {
-                float cx = Screen.width * 0.5f, cy = Screen.height * 0.5f;
-                GUI.Box(new Rect(cx - 2, cy - 10, 4, 20), "");
-                GUI.Box(new Rect(cx - 10, cy - 2, 20, 4), "");
+                var mp = Event.current.mousePosition;
+                GUI.Box(new Rect(mp.x + 12, mp.y + 8, 190, 26), $"Drop: {_dragging.Value.Label}");
             }
-            if (!_hudOpen) return;
+        }
 
-            GUI.Box(_winRect, "HikariEngine 3D Builder v2.1 (F10 Hide)");
-            float x = _winRect.x + 12, y = _winRect.y + 26, w = _winRect.width - 24;
+        private void DrawTopBar(float sw)
+        {
+            GUI.Box(new Rect(0, 0, sw, 44), "");
+            float x = 10;
+            GUI.Label(new Rect(x, 12, 165, 22), "HikariEngine v3.0 Native"); x += 168;
+            if (GUI.Button(new Rect(x, 8, 128, 28), "+ New Empty Map")) CreateEmptyMap(); x += 134;
+            if (GUI.Button(new Rect(x, 8, 118, 28), "Save & Export")) { _hotReload.StartWatching(_packInput, _sceneInput); _hotReload.SaveSceneAndExport(_entities, _sceneId); _status = _hotReload.LastEvent; } x += 124;
+            if (GUI.Button(new Rect(x, 8, 110, 28), "Load Scene")) { _hotReload.StartWatching(_packInput, _sceneInput); HotReloadSceneInPlace(); } x += 116;
+            if (GUI.Button(new Rect(x, 8, 136, 28), _hotReload.Enabled ? "Hot-Reload: ON" : "Hot-Reload: OFF")) _hotReload.Enabled = !_hotReload.Enabled; x += 142;
+            if (GUI.Button(new Rect(x, 8, 126, 28), "Play Test (Ctrl+G)")) { _playMode = true; _talkingNpc = null; } x += 132;
+            GUI.Label(new Rect(x, 12, 42, 22), "Pack:"); x += 40;
+            _packInput = GUI.TextField(new Rect(x, 10, 120, 24), _packInput); x += 126;
+            GUI.Label(new Rect(x, 12, 44, 22), "Map:"); x += 44;
+            _sceneInput = GUI.TextField(new Rect(x, 10, 110, 24), _sceneInput);
+        }
 
-            GUI.Label(new Rect(x, y, w, 20), _connected ? $"Studio: CONNECTED | Pack: {(_activePack == "" ? "(auto)" : _activePack)}" : "Studio: OFFLINE (run Overfield Builder.bat)");
-            y += 22;
+        private void DrawHierarchyDock(float sh)
+        {
+            Rect r = new Rect(0, 44, 232, sh - 228);
+            GUI.Box(r, $"Scene Hierarchy ({_entities.Count})");
+            _hierScroll = GUI.BeginScrollView(new Rect(6, 70, 220, r.height - 62), _hierScroll, new Rect(0, 0, 200, Math.Max(200, _entities.Count * 28 + 10)));
+            for (int i = 0; i < _entities.Count; i++)
+            {
+                var e = _entities[i];
+                string prefix = i == _selIdx ? "> " : "  ";
+                if (GUI.Button(new Rect(2, i * 28, 196, 24), $"{prefix}[{e.Kind}] {e.Name}"))
+                    _selIdx = i;
+            }
+            GUI.EndScrollView();
+            if (GUI.Button(new Rect(8, r.yMax - 30, 104, 24), "Dup (Shift+D)") && Selected != null) DuplicateEntity(Selected);
+            if (GUI.Button(new Rect(118, r.yMax - 30, 104, 24), "Delete") && Selected != null) DeleteSelected();
+        }
 
-            var wp = GetTargetWorldPos(out int ry);
-            GUI.Label(new Rect(x, y, w, 20), $"Aim 3D: X={(int)(wp.x * 100)}  Y={(int)(wp.y * 100)}  Z={(int)(wp.z * 100)}  Rot={ry}");
-            y += 24;
+        private void DrawInspectorDock(float sw, float sh)
+        {
+            Rect r = new Rect(sw - 322, 44, 322, sh - 228);
+            GUI.Box(r, "Snowdrop Component Inspector");
+            var e = Selected;
+            if (e == null)
+            {
+                GUI.Label(new Rect(r.x + 14, r.y + 40, 290, 90), "Select an entity in the 3D scene or Hierarchy.\n\nTip: Drag & drop Props/NPCs from the bottom Library into the 3D viewport, or drag Animations/Actions/Dialogues onto this Inspector!");
+                return;
+            }
 
-            if (GUI.Button(new Rect(x, y, w * 0.48f, 26), _freeCam ? "Free-Cam: ON (F6)" : "Free-Cam: OFF (F6)")) ToggleFreeCam();
-            if (GUI.Button(new Rect(x + w * 0.52f, y, w * 0.48f, 26), "New Empty Map (Offline)")) CreateEmptySandboxScene();
-            y += 30;
-            if (GUI.Button(new Rect(x, y, w, 24), $"Clear Placed Objects ({_placed.Count})")) ClearPlaced();
+            _inspScroll = GUI.BeginScrollView(new Rect(r.x + 6, r.y + 26, 310, r.height - 34), _inspScroll, new Rect(0, 0, 288, 720));
+            float y = 4, w = 284;
+
+            GUI.Label(new Rect(4, y, 50, 20), "Name:"); e.Name = GUI.TextField(new Rect(56, y, w - 56, 21), e.Name); y += 26;
+            GUI.Label(new Rect(4, y, 50, 20), "ID:");
+            string idStr = GUI.TextField(new Rect(56, y, 90, 21), e.TargetId.ToString());
+            if (int.TryParse(idStr, out int nid)) e.TargetId = nid;
+            if (GUI.Button(new Rect(152, y, 132, 22), $"Collider: {(e.HasCollider ? "ON" : "OFF")}")) { e.HasCollider = !e.HasCollider; e.ApplyCollider(); }
             y += 28;
 
-            for (int i = 0; i < _kinds.Length; i++)
+            // Blender Transform Component
+            e.SyncFromInstance();
+            GUI.Label(new Rect(4, y, w, 20), $"Transform  X:{e.Pos.x:0.0}  Y:{e.Pos.y:0.0}  Z:{e.Pos.z:0.0}"); y += 22;
+            if (GUI.Button(new Rect(4, y, 90, 24), "Move (G)")) _gizmo.BeginModal(e, GizmoMode.Grab);
+            if (GUI.Button(new Rect(98, y, 90, 24), "Rotate (R)")) _gizmo.BeginModal(e, GizmoMode.Rotate);
+            if (GUI.Button(new Rect(192, y, 92, 24), "Scale (S)")) _gizmo.BeginModal(e, GizmoMode.Scale);
+            y += 32;
+
+            // Animation Component (Snowdrop Slot)
+            GUI.Box(new Rect(4, y, w, 54), "");
+            if (GUI.Button(new Rect(10, y + 4, 150, 22), e.HasAnimation ? "[v] Animation Comp" : "[+] Add Animation")) e.HasAnimation = !e.HasAnimation;
+            if (e.HasAnimation)
             {
-                float bx = x + (i % 3) * (w / 3f);
-                float by = y + (i / 3) * 26;
-                if (GUI.Button(new Rect(bx, by, w / 3f - 4, 23), (_kindIdx == i ? "* " : "") + _kinds[i])) _kindIdx = i;
+                e.AnimationClip = GUI.TextField(new Rect(10, y + 29, 190, 21), e.AnimationClip);
+                if (GUI.Button(new Rect(206, y + 28, 76, 22), "Play")) e.ApplyAnimation();
             }
-            y += 58;
+            y += 60;
 
-            GUI.Label(new Rect(x, y, 90, 20), "Target / Scene:");
-            _targetIdStr = GUI.TextField(new Rect(x + 92, y, (w - 96) * 0.55f, 21), _targetIdStr);
-            _sceneIdStr = GUI.TextField(new Rect(x + 96 + (w - 96) * 0.55f, y, (w - 96) * 0.45f, 21), _sceneIdStr); y += 26;
-
-            GUI.Label(new Rect(x, y, 90, 20), "Count / Rad:");
-            _countStr = GUI.TextField(new Rect(x + 92, y, (w - 96) * 0.48f, 21), _countStr);
-            _radiusStr = GUI.TextField(new Rect(x + 96 + (w - 96) * 0.48f, y, (w - 96) * 0.52f, 21), _radiusStr); y += 26;
-
-            GUI.Label(new Rect(x, y, 90, 20), "Yoo Prefab:");
-            _prefabPath = GUI.TextField(new Rect(x + 92, y, w - 92, 21), _prefabPath); y += 28;
-
-            if (GUI.Button(new Rect(x, y, w, 30), $"Place {_kinds[_kindIdx].ToUpper()} in 3D & Push (F7)"))
-                PlaceAtCrosshair();
-            y += 38;
-
-            // ---- 3D Transform Gizmo Panel ----
-            GUI.Label(new Rect(x, y, w, 20), "3D Transform Gizmo (Keys 1/2/3, Arrows, PgUp/Dn, Ctrl+Z):"); y += 22;
-            string[] modes = { "1:Move", "2:Rotate", "3:Scale" };
-            for (int i = 0; i < 3; i++)
-                if (GUI.Button(new Rect(x + i * (w / 3f), y, w / 3f - 4, 24), (_gizmoMode == i ? "* " : "") + modes[i])) _gizmoMode = i;
-            y += 30;
-
-            GameObject sel = (_selIdx >= 0 && _selIdx < _placed.Count) ? _placed[_selIdx] : null;
-            if (GUI.Button(new Rect(x, y, 36, 24), "<") && _placed.Count > 0) _selIdx = (_selIdx - 1 + _placed.Count) % _placed.Count;
-            GUI.Label(new Rect(x + 42, y + 2, w - 126, 22), sel != null ? $"[{_selIdx + 1}/{_placed.Count}] {sel.name}" : "No 3D object selected");
-            if (GUI.Button(new Rect(x + w - 80, y, 36, 24), ">") && _placed.Count > 0) _selIdx = (_selIdx + 1) % _placed.Count;
-            if (GUI.Button(new Rect(x + w - 40, y, 40, 24), "Undo")) PerformUndo();
-            y += 30;
-
-            if (sel != null)
+            // Action / Behavior Component (Snowdrop Slot)
+            GUI.Box(new Rect(4, y, w, 54), "");
+            if (GUI.Button(new Rect(10, y + 4, 150, 22), e.HasAction ? "[v] Action Component" : "[+] Add Action")) e.HasAction = !e.HasAction;
+            if (e.HasAction)
             {
-                var p = sel.transform.position;
-                GUI.Label(new Rect(x, y, w, 20), $"Sel: X={(int)(p.x * 100)}  Y={(int)(p.y * 100)}  Z={(int)(p.z * 100)}  RotY={(int)sel.transform.eulerAngles.y}");
-                y += 22;
-                float bw = (w - 10) / 6f;
-                if (GUI.Button(new Rect(x, y, bw, 24), "-X")) ApplyTransformDelta(sel, new Vector3(-_stepAmt, 0, 0));
-                if (GUI.Button(new Rect(x + bw + 2, y, bw, 24), "+X")) ApplyTransformDelta(sel, new Vector3(_stepAmt, 0, 0));
-                if (GUI.Button(new Rect(x + (bw + 2) * 2, y, bw, 24), "-Y")) ApplyTransformDelta(sel, new Vector3(0, -_stepAmt, 0));
-                if (GUI.Button(new Rect(x + (bw + 2) * 3, y, bw, 24), "+Y")) ApplyTransformDelta(sel, new Vector3(0, _stepAmt, 0));
-                if (GUI.Button(new Rect(x + (bw + 2) * 4, y, bw, 24), "-Z")) ApplyTransformDelta(sel, new Vector3(0, 0, -_stepAmt));
-                if (GUI.Button(new Rect(x + (bw + 2) * 5, y, bw, 24), "+Z")) ApplyTransformDelta(sel, new Vector3(0, 0, _stepAmt));
-                y += 30;
-                if (GUI.Button(new Rect(x, y, w * 0.44f, 26), "Push to Studio"))
-                    PushCoordsToStudio(sel.transform.position, ((int)sel.transform.eulerAngles.y % 360 + 360) % 360);
-                if (GUI.Button(new Rect(x + w * 0.46f, y, w * 0.28f, 26), "Collider"))
-                    ToggleCollider(sel);
-                if (GUI.Button(new Rect(x + w * 0.76f, y, w * 0.24f, 26), "Delete"))
+                e.ActionType = GUI.TextField(new Rect(10, y + 29, 160, 21), e.ActionType);
+                GUI.Label(new Rect(176, y + 29, 44, 20), "Rad:");
+                string rs = GUI.TextField(new Rect(220, y + 29, 60, 21), e.ActionRadius.ToString("0.0"));
+                if (float.TryParse(rs, out float nr)) e.ActionRadius = nr;
+            }
+            y += 60;
+
+            // Dialogue Component (Snowdrop Story Slot — type directly!)
+            GUI.Box(new Rect(4, y, w, 340), "");
+            if (GUI.Button(new Rect(10, y + 4, 160, 22), e.HasDialogue ? "[v] Dialogue Component" : "[+] Add Dialogue"))
+            {
+                e.HasDialogue = !e.HasDialogue;
+                if (e.HasDialogue && e.Lines.Count == 0) e.Lines.Add(new HikariDialogueLine { Speaker = e.Name, Text = "Hello!", End = true });
+            }
+            if (e.HasDialogue)
+            {
+                if (GUI.Button(new Rect(182, y + 4, 98, 22), "+ Add Line"))
+                    e.Lines.Add(new HikariDialogueLine { Speaker = e.Name, Text = "", End = true });
+                float ly = y + 32;
+                for (int i = 0; i < e.Lines.Count && ly < y + 315; i++)
                 {
-                    UnityEngine.Object.Destroy(sel);
-                    _placed.RemoveAt(_selIdx);
-                    _selIdx = _placed.Count - 1;
+                    var ln = e.Lines[i];
+                    ln.Speaker = GUI.TextField(new Rect(10, ly, 90, 20), ln.Speaker);
+                    if (GUI.Button(new Rect(254, ly, 26, 20), "X")) { e.Lines.RemoveAt(i); break; }
+                    ly += 22;
+                    ln.Text = GUI.TextArea(new Rect(10, ly, 270, 38), ln.Text);
+                    ly += 44;
                 }
-                y += 34;
+            }
+            GUI.EndScrollView();
+        }
+
+        private void DrawLibraryDock(float sw, float sh)
+        {
+            Rect r = new Rect(0, sh - 184, sw, 184);
+            GUI.Box(r, "");
+            float tx = 10;
+            for (int i = 0; i < _libTabs.Length; i++)
+            {
+                if (GUI.Button(new Rect(tx, r.y + 6, 98, 24), (_libTab == i ? "* " : "") + _libTabs[i])) _libTab = i;
+                tx += 104;
+            }
+            GUI.Label(new Rect(tx + 8, r.y + 8, 52, 20), "Search:");
+            _searchInput = GUI.TextField(new Rect(tx + 62, r.y + 6, 150, 22), _searchInput);
+            GUI.Label(new Rect(tx + 220, r.y + 8, 76, 20), "Yoo Prefab:");
+            _customPrefabInput = GUI.TextField(new Rect(tx + 296, r.y + 6, 220, 22), _customPrefabInput);
+            if (GUI.Button(new Rect(tx + 522, r.y + 6, 92, 24), "Spawn Yoo") && !string.IsNullOrWhiteSpace(_customPrefabInput))
+            {
+                var it = new LibraryItem { Category = "Props", Label = "YooPrefab", Kind = "prop", AssetOrValue = _customPrefabInput.Trim(), Tint = Color.white };
+                var cam = Camera.main;
+                Vector3 p = cam != null ? cam.transform.position + cam.transform.forward * 6f : Vector3.zero;
+                var ent = SpawnEntityFromItem(it, p);
+                _selIdx = _entities.IndexOf(ent);
             }
 
-            GUI.Label(new Rect(x, y, w, 46), _status);
+            // Drag-and-Drop Asset Cards
+            string tabName = _libTabs[_libTab];
+            var items = new List<LibraryItem>();
+            foreach (var it in _library)
+            {
+                if (it.Category != tabName) continue;
+                if (!string.IsNullOrEmpty(_searchInput) && !it.Label.ToLowerInvariant().Contains(_searchInput.ToLowerInvariant())) continue;
+                items.Add(it);
+            }
+
+            _libScroll = GUI.BeginScrollView(new Rect(8, r.y + 36, sw - 16, 114), _libScroll, new Rect(0, 0, Math.Max(sw - 32, items.Count * 138), 96));
+            for (int i = 0; i < items.Count; i++)
+            {
+                Rect card = new Rect(i * 136 + 4, 4, 128, 86);
+                GUI.Box(card, "");
+                GUI.Label(new Rect(card.x + 8, card.y + 10, 112, 38), items[i].Label);
+                GUI.Label(new Rect(card.x + 8, card.y + 52, 112, 22), $"Drag [{items[i].Kind}]");
+                if (Event.current.type == EventType.MouseDown && Event.current.button == 0 && card.Contains(Event.current.mousePosition))
+                {
+                    _dragging = items[i];
+                    Event.current.Use();
+                }
+            }
+            GUI.EndScrollView();
+
+            GUI.Label(new Rect(10, sh - 26, sw - 20, 22), $"Status: {_status}   |   Hot-Reload: {_hotReload.LastEvent}");
+        }
+
+        private void DrawPlayModeHUD()
+        {
+            float sw = Screen.width, sh = Screen.height;
+            GUI.Box(new Rect(sw * 0.5f - 210, 12, 420, 30), "PLAY TEST (WYSIWYP) — WASD Move | E = Talk to NPC | Ctrl+G = Editor");
+            if (_talkingNpc != null && _talkLineIdx < _talkingNpc.Lines.Count)
+            {
+                var ln = _talkingNpc.Lines[_talkLineIdx];
+                GUI.Box(new Rect(sw * 0.5f - 320, sh - 160, 640, 130), "");
+                GUI.Label(new Rect(sw * 0.5f - 300, sh - 148, 600, 24), $"[{ln.Speaker}]");
+                GUI.Label(new Rect(sw * 0.5f - 300, sh - 120, 600, 56), ln.Text);
+                if (GUI.Button(new Rect(sw * 0.5f + 190, sh - 62, 110, 26), "Next (E)"))
+                {
+                    _talkLineIdx++;
+                    if (_talkLineIdx >= _talkingNpc.Lines.Count) { _talkingNpc = null; _talkLineIdx = 0; }
+                }
+            }
         }
     }
 }

@@ -21,6 +21,7 @@
     <Reference Include="$(BepDir)\interop\UnityEngine.InputLegacyModule.dll" Private="false" />
     <Reference Include="$(BepDir)\interop\UnityEngine.IMGUIModule.dll" Private="false" />
     <Reference Include="$(BepDir)\interop\UnityEngine.PhysicsModule.dll" Private="false" />
+    <Reference Include="$(BepDir)\interop\UnityEngine.AnimationModule.dll" Private="false" />
     <Reference Include="$(BepDir)\interop\YooAsset.dll" Private="false" />
   </ItemGroup>
 </Project>
