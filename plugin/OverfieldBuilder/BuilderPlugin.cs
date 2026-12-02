@@ -74,6 +74,41 @@ namespace OverfieldBuilder
         private int _talkLineIdx = 0;
 
         private GameObject _sandboxRoot;
+        private Camera _engineCam;
+        private static Shader _urpShader;
+
+        internal static void ApplyUrpColor(GameObject go, Color col)
+        {
+            if (go == null) return;
+            var r = go.GetComponent<Renderer>();
+            if (r == null) return;
+            if (_urpShader == null)
+            {
+                string[] cands = {
+                    "Universal Render Pipeline/Simple Lit",
+                    "Universal Render Pipeline/Lit",
+                    "Universal Render Pipeline/Unlit",
+                    "Unlit/Color",
+                    "Sprites/Default",
+                    "Hidden/Internal-Colored"
+                };
+                foreach (var s in cands) { _urpShader = Shader.Find(s); if (_urpShader != null) break; }
+            }
+            if (_urpShader != null)
+            {
+                var mat = new Material(_urpShader);
+                if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", col);
+                if (mat.HasProperty("_Color")) mat.SetColor("_Color", col);
+                mat.color = col;
+                r.sharedMaterial = mat;
+            }
+            else if (r.material != null)
+            {
+                r.material.color = col;
+            }
+        }
+
+        private Camera ActiveCam => _engineCam != null ? _engineCam : Camera.main;
 
         private void Awake()
         {
@@ -243,7 +278,7 @@ namespace OverfieldBuilder
 
         private Vector3 RaycastFromMouse()
         {
-            var cam = Camera.main;
+            var cam = ActiveCam;
             if (cam == null) return Vector3.zero;
             Ray ray = cam.ScreenPointToRay(Input.mousePosition);
             if (Physics.Raycast(ray, out RaycastHit hit, 200f)) return hit.point;
@@ -252,7 +287,7 @@ namespace OverfieldBuilder
 
         private void TrySelectEntityAtMouse()
         {
-            var cam = Camera.main;
+            var cam = ActiveCam;
             if (cam == null) return;
             Ray ray = cam.ScreenPointToRay(Input.mousePosition);
             if (!Physics.Raycast(ray, out RaycastHit hit, 200f) || hit.collider == null) return;
@@ -329,11 +364,11 @@ namespace OverfieldBuilder
                     }
                 }
                 go = GameObject.CreatePrimitive(pt);
+                go.layer = 0;
                 if (ent.Scale == Vector3.one) ent.Scale = defScale;
                 go.transform.position = ent.Pos + Vector3.up * (ent.Scale.y * 0.5f);
                 ent.Pos = go.transform.position;
-                var r = go.GetComponent<Renderer>();
-                if (r != null && r.material != null) r.material.color = fallbackTint;
+                ApplyUrpColor(go, fallbackTint);
             }
 
             go.name = $"Hikari_{ent.Name}";
@@ -442,43 +477,75 @@ namespace OverfieldBuilder
                 _sandboxRoot = new GameObject("HikariSandboxWorld");
                 UnityEngine.Object.DontDestroyOnLoad(_sandboxRoot);
 
+                // Disable any game title/UI cameras so our dedicated HikariEngine URP camera renders cleanly
+                foreach (var oldCam in UnityEngine.Object.FindObjectsOfType<Camera>())
+                {
+                    if (oldCam != null && !oldCam.gameObject.name.StartsWith("Hikari"))
+                        oldCam.enabled = false;
+                }
+
+                // Ground plane (150m x 150m) with URP material + collider for raycast placement
                 var ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
                 ground.name = "HikariSandboxGround";
+                ground.layer = 0;
                 ground.transform.SetParent(_sandboxRoot.transform, false);
                 ground.transform.localScale = new Vector3(15f, 1f, 15f);
-                var gr = ground.GetComponent<Renderer>();
-                if (gr != null && gr.material != null) gr.material.color = new Color(0.22f, 0.26f, 0.32f, 1f);
+                ApplyUrpColor(ground, new Color(0.18f, 0.21f, 0.26f, 1f));
 
+                // Blender-style 3D World Grid (2m spacing, -20m..+20m) + Red X / Blue Z origin axes
+                for (int g = -20; g <= 20; g += 2)
+                {
+                    var lx = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                    lx.name = $"HikariGridX_{g}"; lx.layer = 0;
+                    var cx = lx.GetComponent<Collider>(); if (cx != null) UnityEngine.Object.Destroy(cx);
+                    lx.transform.SetParent(_sandboxRoot.transform, false);
+                    lx.transform.position = new Vector3(0f, 0.015f, g);
+                    lx.transform.localScale = new Vector3(40f, 0.01f, g == 0 ? 0.08f : 0.03f);
+                    ApplyUrpColor(lx, g == 0 ? new Color(0.85f, 0.25f, 0.28f, 1f) : new Color(0.30f, 0.35f, 0.43f, 1f));
+
+                    var lz = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                    lz.name = $"HikariGridZ_{g}"; lz.layer = 0;
+                    var cz = lz.GetComponent<Collider>(); if (cz != null) UnityEngine.Object.Destroy(cz);
+                    lz.transform.SetParent(_sandboxRoot.transform, false);
+                    lz.transform.position = new Vector3(g, 0.015f, 0f);
+                    lz.transform.localScale = new Vector3(g == 0 ? 0.08f : 0.03f, 0.01f, 40f);
+                    ApplyUrpColor(lz, g == 0 ? new Color(0.25f, 0.52f, 0.92f, 1f) : new Color(0.30f, 0.35f, 0.43f, 1f));
+                }
+
+                // Clean directional sunlight
                 var sun = new GameObject("HikariSandboxSun");
                 sun.transform.SetParent(_sandboxRoot.transform, false);
                 sun.transform.rotation = Quaternion.Euler(48f, -35f, 0f);
                 var lt = sun.AddComponent<Light>();
-                lt.type = LightType.Directional; lt.intensity = 1.2f;
+                lt.type = LightType.Directional; lt.intensity = 1.35f; lt.color = Color.white;
 
-                var cam = Camera.main;
-                if (cam == null)
-                {
-                    var cg = new GameObject("HikariCamera"); cg.tag = "MainCamera";
-                    cg.transform.SetParent(_sandboxRoot.transform, false);
-                    cam = cg.AddComponent<Camera>();
-                }
-                cam.clearFlags = CameraClearFlags.SolidColor;
-                cam.backgroundColor = new Color(0.10f, 0.13f, 0.18f, 1f);
-                cam.transform.position = new Vector3(0f, 7f, -14f);
-                cam.transform.LookAt(Vector3.zero);
+                // Dedicated HikariEngine Camera (cullingMask = Everything, depth = 99)
+                var cg = new GameObject("HikariEngineCamera");
+                cg.tag = "MainCamera";
+                cg.transform.SetParent(_sandboxRoot.transform, false);
+                _engineCam = cg.AddComponent<Camera>();
+                _engineCam.clearFlags = CameraClearFlags.SolidColor;
+                _engineCam.backgroundColor = new Color(0.11f, 0.14f, 0.19f, 1f);
+                _engineCam.cullingMask = ~0;
+                _engineCam.nearClipPlane = 0.1f;
+                _engineCam.farClipPlane = 1000f;
+                _engineCam.depth = 99f;
+                _engineCam.fieldOfView = 60f;
+                _engineCam.transform.position = new Vector3(0f, 7f, -14f);
+                _engineCam.transform.LookAt(Vector3.zero);
                 if (!_freeCam) ToggleFreeCam();
-                _camPos = cam.transform.position;
-                _yaw = cam.transform.eulerAngles.y;
-                _pitch = cam.transform.eulerAngles.x;
+                _camPos = _engineCam.transform.position;
+                _yaw = _engineCam.transform.eulerAngles.y;
+                _pitch = _engineCam.transform.eulerAngles.x;
 
-                _status = "Empty 3D Map ready! Drag & drop Assets or NPCs from the bottom Library into the scene.";
+                _status = "Empty 3D Map ready (URP Grid Active)! Drag & drop Assets or NPCs into the scene.";
             }
             catch (Exception ex) { _status = $"Empty Map err: {ex.Message}"; }
         }
 
         private void FocusCameraOn(Vector3 target)
         {
-            var cam = Camera.main;
+            var cam = ActiveCam;
             if (cam == null) return;
             if (!_freeCam) ToggleFreeCam();
             _camPos = target + new Vector3(0f, 3f, -6f);
@@ -490,7 +557,7 @@ namespace OverfieldBuilder
 
         private void ToggleFreeCam()
         {
-            var cam = Camera.main;
+            var cam = ActiveCam;
             if (cam == null) return;
             _freeCam = !_freeCam;
             if (_freeCam)
@@ -504,7 +571,7 @@ namespace OverfieldBuilder
 
         private void UpdateFreeCam()
         {
-            var cam = Camera.main;
+            var cam = ActiveCam;
             if (cam == null) return;
             if (Input.GetMouseButton(1))
             {
@@ -535,7 +602,7 @@ namespace OverfieldBuilder
                     if (_talkLineIdx >= _talkingNpc.Lines.Count) { _talkingNpc = null; _talkLineIdx = 0; }
                     return;
                 }
-                var cam = Camera.main;
+                var cam = ActiveCam;
                 if (cam == null) return;
                 HikariEntity best = null; float bestDist = 6f;
                 foreach (var e in _entities)

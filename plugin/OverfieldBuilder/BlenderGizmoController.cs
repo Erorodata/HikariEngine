@@ -213,23 +213,22 @@ namespace OverfieldBuilder
             }
             _gizmoRoot.SetActive(true);
             _gizmoRoot.transform.position = pos;
-            if (_rX != null && _rX.material != null) _rX.material.color = (Axis == AxisLock.X) ? Color.yellow : Color.red;
-            if (_rY != null && _rY.material != null) _rY.material.color = (Axis == AxisLock.Y) ? Color.yellow : Color.green;
-            if (_rZ != null && _rZ.material != null) _rZ.material.color = (Axis == AxisLock.Z) ? Color.yellow : Color.blue;
+            if (_rX != null) BuilderBehaviour.ApplyUrpColor(_rX.gameObject, (Axis == AxisLock.X) ? Color.yellow : Color.red);
+            if (_rY != null) BuilderBehaviour.ApplyUrpColor(_rY.gameObject, (Axis == AxisLock.Y) ? Color.yellow : Color.green);
+            if (_rZ != null) BuilderBehaviour.ApplyUrpColor(_rZ.gameObject, (Axis == AxisLock.Z) ? Color.yellow : Color.blue);
         }
 
         private static Renderer MakeBar(Transform parent, string name, Vector3 pos, Vector3 scale, Color col)
         {
             var c = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            c.name = name;
+            c.name = name; c.layer = 0;
             var colComp = c.GetComponent<Collider>();
             if (colComp != null) UnityEngine.Object.Destroy(colComp);
             c.transform.SetParent(parent, false);
             c.transform.localPosition = pos;
             c.transform.localScale = scale;
-            var r = c.GetComponent<Renderer>();
-            if (r != null && r.material != null) r.material.color = col;
-            return r;
+            BuilderBehaviour.ApplyUrpColor(c, col);
+            return c.GetComponent<Renderer>();
         }
     }
 }
