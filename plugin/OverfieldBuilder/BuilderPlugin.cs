@@ -41,7 +41,9 @@ namespace OverfieldBuilder
 
         private readonly SnowdropHotReload _hotReload = new SnowdropHotReload();
         private readonly BlenderGizmoController _gizmo = new BlenderGizmoController();
+        private readonly ViewportGizmo _vpGizmo = new ViewportGizmo();
         private readonly List<HikariEntity> _entities = new List<HikariEntity>();
+        private Texture2D _lineTex;
 
         private bool _uiVisible = true;
         private bool _offlineMode = true; // Auto-boots directly into Offline 3D Engine (zero server required!)
@@ -615,10 +617,81 @@ namespace OverfieldBuilder
             }
         }
 
+        private void DrawLine2D(Vector2 a, Vector2 b, Color col, float width)
+        {
+            if (_lineTex == null) { _lineTex = new Texture2D(1, 1); _lineTex.SetPixel(0, 0, Color.white); _lineTex.Apply(); }
+            Vector2 d = b - a; float len = d.magnitude;
+            if (len < 1f) return;
+            var pc = GUI.color; var pm = GUI.matrix;
+            GUI.color = col;
+            GUIUtility.RotateAroundPivot(Mathf.Atan2(d.y, d.x) * Mathf.Rad2Deg, a);
+            GUI.DrawTexture(new Rect(a.x, a.y - width * 0.5f, len, width), _lineTex);
+            GUI.matrix = pm; GUI.color = pc;
+        }
+
+        private void DrawLine3D(Camera cam, Vector3 wa, Vector3 wb, Color col, float width = 1.4f)
+        {
+            Vector3 sa = cam.WorldToScreenPoint(wa), sb = cam.WorldToScreenPoint(wb);
+            if (sa.z <= 0.1f || sb.z <= 0.1f) return;
+            DrawLine2D(new Vector2(sa.x, Screen.height - sa.y), new Vector2(sb.x, Screen.height - sb.y), col, width);
+        }
+
+        private void Draw3DOverlayGridAndEntities(Camera cam)
+        {
+            if (cam == null) return;
+            // 1. URP-proof Blender 3D perspective grid (-20m..+20m, 2m spacing)
+            for (int g = -20; g <= 20; g += 2)
+            {
+                Color cx = g == 0 ? new Color(0.95f, 0.28f, 0.32f, 0.85f) : new Color(0.45f, 0.52f, 0.64f, 0.28f);
+                Color cz = g == 0 ? new Color(0.28f, 0.58f, 0.98f, 0.85f) : new Color(0.45f, 0.52f, 0.64f, 0.28f);
+                DrawLine3D(cam, new Vector3(-20f, 0f, g), new Vector3(20f, 0f, g), cx, g == 0 ? 2.2f : 1.0f);
+                DrawLine3D(cam, new Vector3(g, 0f, -20f), new Vector3(g, 0f, 20f), cz, g == 0 ? 2.2f : 1.0f);
+            }
+
+            // 2. Crisp 3D wireframe bounding boxes + labels for every placed entity
+            for (int i = 0; i < _entities.Count; i++)
+            {
+                var e = _entities[i];
+                if (e.Instance == null) continue;
+                bool isSel = (i == _selIdx);
+                Color col = isSel ? new Color(1f, 0.88f, 0.25f, 0.95f) : (e.Kind switch
+                {
+                    "npc" => new Color(0.12f, 0.88f, 0.96f, 0.9f),
+                    "spawn" => new Color(0.98f, 0.32f, 0.38f, 0.9f),
+                    "chest" => new Color(0.98f, 0.78f, 0.20f, 0.9f),
+                    "trigger" => new Color(0.68f, 0.42f, 1f, 0.9f),
+                    "entry" => new Color(0.24f, 0.92f, 0.54f, 0.9f),
+                    _ => new Color(0.75f, 0.82f, 0.92f, 0.85f)
+                });
+                var t = e.Instance.transform;
+                Vector3 hs = Vector3.one * 0.5f;
+                Vector3[] c = new Vector3[8];
+                for (int k = 0; k < 8; k++)
+                    c[k] = t.TransformPoint(new Vector3((k & 1) == 0 ? -hs.x : hs.x, (k & 2) == 0 ? -hs.y : hs.y, (k & 4) == 0 ? -hs.z : hs.z));
+                int[,] edges = { {0,1},{1,3},{3,2},{2,0}, {4,5},{5,7},{7,6},{6,4}, {0,4},{1,5},{2,6},{3,7} };
+                float lw = isSel ? 2.2f : (e.HasCollider ? 1.5f : 1.0f);
+                for (int ed = 0; ed < 12; ed++) DrawLine3D(cam, c[edges[ed, 0]], c[edges[ed, 1]], col, lw);
+
+                Vector3 lp = cam.WorldToScreenPoint(t.position + Vector3.up * (t.localScale.y * 0.65f + 0.35f));
+                if (lp.z > 0.1f)
+                    GUI.Label(new Rect(lp.x - 65, Screen.height - lp.y - 12, 160, 22), $"{e.Name}{(e.HasCollider ? "" : " [NoCol]")}");
+            }
+        }
+
         private void OnGUI()
         {
+            var cam = ActiveCam;
+            if (cam != null) Draw3DOverlayGridAndEntities(cam);
+
             if (_playMode) { DrawPlayModeHUD(); return; }
             if (!_uiVisible) return;
+
+            // Interactive Umbrella/Parasol-proven ViewportGizmo (draggable RGB arrows / rings / scale ring!)
+            if (Selected != null && Selected.Instance != null && cam != null && !_gizmo.IsModalActive)
+            {
+                if (_vpGizmo.DrawAndHandle(Selected.Instance.transform, cam))
+                    Selected.SyncFromInstance();
+            }
 
             float sw = Screen.width, sh = Screen.height;
             DrawTopBar(sw);
@@ -695,9 +768,9 @@ namespace OverfieldBuilder
             // Blender Transform Component
             e.SyncFromInstance();
             GUI.Label(new Rect(4, y, w, 20), $"Transform  X:{e.Pos.x:0.0}  Y:{e.Pos.y:0.0}  Z:{e.Pos.z:0.0}"); y += 22;
-            if (GUI.Button(new Rect(4, y, 90, 24), "Move (G)")) _gizmo.BeginModal(e, GizmoMode.Grab);
-            if (GUI.Button(new Rect(98, y, 90, 24), "Rotate (R)")) _gizmo.BeginModal(e, GizmoMode.Rotate);
-            if (GUI.Button(new Rect(192, y, 92, 24), "Scale (S)")) _gizmo.BeginModal(e, GizmoMode.Scale);
+            if (GUI.Button(new Rect(4, y, 90, 24), (_vpGizmo.Mode == 0 ? "* " : "") + "Move (G)")) { _vpGizmo.Mode = 0; _gizmo.BeginModal(e, GizmoMode.Grab); }
+            if (GUI.Button(new Rect(98, y, 90, 24), (_vpGizmo.Mode == 1 ? "* " : "") + "Rotate (R)")) { _vpGizmo.Mode = 1; _gizmo.BeginModal(e, GizmoMode.Rotate); }
+            if (GUI.Button(new Rect(192, y, 92, 24), (_vpGizmo.Mode == 2 ? "* " : "") + "Scale (S)")) { _vpGizmo.Mode = 2; _gizmo.BeginModal(e, GizmoMode.Scale); }
             y += 32;
 
             // Animation Component (Snowdrop Slot)
