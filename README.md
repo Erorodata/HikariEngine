@@ -1,6 +1,6 @@
-# HikariEngine v3.0 — Native 3D Game Engine for OverField
+# HikariEngine v3.1 — Native Offline 3D Game Engine for OverField
 
-**Zero web wrapper. Zero browser required.** HikariEngine v3.0 runs natively inside the real 3D OverField Unity IL2CPP engine, combining **Snowdrop's Live Hot-Reload & Drag-Drop Component Architecture**, **Blender's Modal 3D Transforms**, and **CryEngine's WYSIWYP Play-In-Editor**.
+**100% Offline-First. Zero game server required. Zero web wrapper.** HikariEngine automatically boots directly into a clean lit 3D Engine Editor (suppressing login/network popups), combining **Snowdrop's Live Hot-Reload & Drag-Drop Component Architecture**, **Blender's Modal 3D Transforms**, and **CryEngine's WYSIWYP Play-In-Editor**.
 
 ---
 

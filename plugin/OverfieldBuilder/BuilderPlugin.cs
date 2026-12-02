@@ -44,6 +44,10 @@ namespace OverfieldBuilder
         private readonly List<HikariEntity> _entities = new List<HikariEntity>();
 
         private bool _uiVisible = true;
+        private bool _offlineMode = true; // Auto-boots directly into Offline 3D Engine (zero server required!)
+        private bool _autoBootDone = false;
+        private float _bootTimer = 0f;
+        private float _uiSuppressTimer = 0f;
         private bool _playMode = false; // CryEngine WYSIWYP Play-In-Editor
         private bool _freeCam = false;
         private float _yaw, _pitch;
@@ -114,6 +118,27 @@ namespace OverfieldBuilder
 
         private void Update()
         {
+            // Offline-first auto-boot: enter clean 3D engine automatically without needing any game server!
+            if (_offlineMode && !_autoBootDone)
+            {
+                _bootTimer += Time.unscaledDeltaTime;
+                if (_bootTimer >= 1.5f)
+                {
+                    _autoBootDone = true;
+                    CreateEmptyMap();
+                    _status = "Offline 3D Engine Ready (no server required) — Drag & drop Assets/NPCs from Library!";
+                }
+            }
+            if (_offlineMode && _autoBootDone)
+            {
+                _uiSuppressTimer += Time.unscaledDeltaTime;
+                if (_uiSuppressTimer >= 1.0f)
+                {
+                    _uiSuppressTimer = 0f;
+                    SuppressGameLoginPopups();
+                }
+            }
+
             if (Input.GetKeyDown(KeyCode.F10)) _uiVisible = !_uiVisible;
             if ((Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) && Input.GetKeyDown(KeyCode.G))
             {
@@ -392,18 +417,27 @@ namespace OverfieldBuilder
             _status = $"[Snowdrop Hot-Reload] {_hotReload.LastEvent}";
         }
 
+        private void SuppressGameLoginPopups()
+        {
+            try
+            {
+                foreach (var cv in UnityEngine.Object.FindObjectsOfType<GameObject>())
+                {
+                    if (cv == null || !cv.activeInHierarchy || cv.name.StartsWith("Hikari")) continue;
+                    string n = cv.name.ToLowerInvariant();
+                    if (n.Contains("canvas") || n.Contains("uiroot") || n.Contains("login") || n.Contains("splash") || n.Contains("tip") || n.Contains("popup") || n.Contains("loading"))
+                        cv.SetActive(false);
+                }
+            }
+            catch { }
+        }
+
         private void CreateEmptyMap()
         {
             try
             {
                 if (_sandboxRoot != null) UnityEngine.Object.Destroy(_sandboxRoot);
-                foreach (var cv in UnityEngine.Object.FindObjectsOfType<GameObject>())
-                {
-                    if (cv == null || cv.name.StartsWith("Hikari")) continue;
-                    string n = cv.name.ToLowerInvariant();
-                    if (n.Contains("canvas") || n.Contains("uiroot") || n.Contains("login") || n.Contains("splash") || n.Contains("tip"))
-                        cv.SetActive(false);
-                }
+                SuppressGameLoginPopups();
 
                 _sandboxRoot = new GameObject("HikariSandboxWorld");
                 UnityEngine.Object.DontDestroyOnLoad(_sandboxRoot);
@@ -541,8 +575,8 @@ namespace OverfieldBuilder
         {
             GUI.Box(new Rect(0, 0, sw, 44), "");
             float x = 10;
-            GUI.Label(new Rect(x, 12, 165, 22), "HikariEngine v3.0 Native"); x += 168;
-            if (GUI.Button(new Rect(x, 8, 128, 28), "+ New Empty Map")) CreateEmptyMap(); x += 134;
+            GUI.Label(new Rect(x, 12, 175, 22), "HikariEngine v3.1 Offline"); x += 178;
+            if (GUI.Button(new Rect(x, 8, 124, 28), "+ New Empty Map")) { _offlineMode = true; CreateEmptyMap(); } x += 130;
             if (GUI.Button(new Rect(x, 8, 118, 28), "Save & Export")) { _hotReload.StartWatching(_packInput, _sceneInput); _hotReload.SaveSceneAndExport(_entities, _sceneId); _status = _hotReload.LastEvent; } x += 124;
             if (GUI.Button(new Rect(x, 8, 110, 28), "Load Scene")) { _hotReload.StartWatching(_packInput, _sceneInput); HotReloadSceneInPlace(); } x += 116;
             if (GUI.Button(new Rect(x, 8, 136, 28), _hotReload.Enabled ? "Hot-Reload: ON" : "Hot-Reload: OFF")) _hotReload.Enabled = !_hotReload.Enabled; x += 142;
