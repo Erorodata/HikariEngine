@@ -1,4 +1,4 @@
 @echo off
-title HikariEngine v3.0 — Native 3D Game Engine
+title HikariEngine v4.0 — Native 3D Engine (Top-Down, Offline)
 cd /d "%~dp0Client"
 start "" "launcher.exe"

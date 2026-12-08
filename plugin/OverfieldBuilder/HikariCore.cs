@@ -23,14 +23,42 @@ namespace OverfieldBuilder
     }
 
     /// <summary>
+    /// Tracks an existing OverField scene GameObject that was removed (disabled) by the user.
+    /// </summary>
+    public class RemovedOverfieldAsset
+    {
+        public string Path = "";
+        public string Name = "";
+        public GameObject Instance;
+    }
+
+    /// <summary>
+    /// Full HikariEngine scene document: added entities + modified OverField asset transforms + removed OverField items.
+    /// </summary>
+    public class HikariSceneData
+    {
+        public List<HikariEntity> Entities = new List<HikariEntity>();
+        public List<HikariEntity> ModifiedAssets = new List<HikariEntity>();
+        public List<RemovedOverfieldAsset> RemovedAssets = new List<RemovedOverfieldAsset>();
+    }
+
+    /// <summary>
     /// Snowdrop-style modular Entity composed of toggleable/drag-drop Components.
+    /// Also represents tracked overrides on existing OverField scene GameObjects (IsOverfieldAsset = true).
     /// </summary>
     public class HikariEntity
     {
         public string Uid = Guid.NewGuid().ToString("N").Substring(0, 8);
         public string Name = "Entity";
-        public string Kind = "prop"; // prop | npc | spawn | chest | trigger | entry
+        public string Kind = "prop"; // prop | npc | spawn | chest | trigger | entry | overfield_asset
         public int TargetId = 90001;
+
+        // Existing OverField scene asset tracking
+        public bool IsOverfieldAsset = false;
+        public string OriginalPath = "";
+        public Vector3 OriginalPos;
+        public Vector3 OriginalRotEuler;
+        public Vector3 OriginalScale = Vector3.one;
 
         // Asset Component
         public string PrefabPath = "";
@@ -59,6 +87,54 @@ namespace OverfieldBuilder
         public int DialogueId = 900011;
         public List<HikariDialogueLine> Lines = new List<HikariDialogueLine>();
 
+        public static string GetHierarchyPath(Transform t)
+        {
+            if (t == null) return "";
+            var stack = new Stack<string>();
+            Transform cur = t;
+            int guard = 0;
+            while (cur != null && guard++ < 64)
+            {
+                stack.Push(cur.name);
+                cur = cur.parent;
+            }
+            return string.Join("/", stack);
+        }
+
+        public static GameObject FindByHierarchyPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            var exact = GameObject.Find(path);
+            if (exact != null) return exact;
+            string leaf = path;
+            int slash = path.LastIndexOf('/');
+            if (slash >= 0 && slash + 1 < path.Length) leaf = path.Substring(slash + 1);
+            try
+            {
+                foreach (var tr in UnityEngine.Object.FindObjectsOfType<Transform>(true))
+                {
+                    if (tr != null && tr.name == leaf && GetHierarchyPath(tr) == path)
+                        return tr.gameObject;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public void ResetToOriginal()
+        {
+            if (!IsOverfieldAsset) return;
+            Pos = OriginalPos;
+            RotEuler = OriginalRotEuler;
+            Scale = OriginalScale;
+            if (Instance != null)
+            {
+                Instance.transform.position = Pos;
+                Instance.transform.eulerAngles = RotEuler;
+                Instance.transform.localScale = Scale;
+            }
+        }
+
         public void SyncFromInstance()
         {
             if (Instance == null) return;
@@ -73,8 +149,11 @@ namespace OverfieldBuilder
             Instance.transform.position = Pos;
             Instance.transform.eulerAngles = RotEuler;
             Instance.transform.localScale = Scale;
-            ApplyCollider();
-            ApplyAnimation();
+            if (!IsOverfieldAsset)
+            {
+                ApplyCollider();
+                ApplyAnimation();
+            }
         }
 
         public void ApplyCollider()
@@ -105,12 +184,31 @@ namespace OverfieldBuilder
     }
 
     /// <summary>
-    /// Snowdrop-style Live Hot-Reload file watcher + zero-dependency JSON scene/pack serializer.
-    /// Watches H:\Backup\Server\packs\<pack>\hikari_scenes\ and triggers in-memory hot-reload without restarting.
+    /// Snowdrop-style Live Hot-Reload file watcher + zero-dependency JSON scene/pack serializer (pure native, zero web).
+    /// Watches &lt;Rozefield server&gt;\packs\&lt;pack&gt;\hikari_scenes\ (see PacksRoot) and triggers in-memory hot-reload without restarting.
     /// </summary>
     public class SnowdropHotReload
     {
-        public const string PacksRoot = @"H:\Backup\Server\packs";
+        /// <summary>Rozefield server packs folder, found from the Hikari client folder so moving H:\Backup never breaks it:
+        /// 1) BepInEx\config\hikari_packs_root.txt (one line: a folder), 2) &lt;H:\Backup&gt;\Rozefield\Server\packs
+        /// (Client is &lt;H:\Backup&gt;\Hikari Engine\HikariEngine\Client), 3) H:\Backup\Rozefield\Server\packs.</summary>
+        public static readonly string PacksRoot = ResolvePacksRoot();
+        private static string ResolvePacksRoot()
+        {
+            try
+            {
+                string cfg = Path.Combine(BepInEx.Paths.ConfigPath, "hikari_packs_root.txt");
+                if (File.Exists(cfg))
+                {
+                    string p = File.ReadAllText(cfg).Trim();
+                    if (p.Length > 0) return Path.GetFullPath(p);
+                }
+                string rel = Path.GetFullPath(Path.Combine(BepInEx.Paths.GameRootPath, "..", "..", "..", "Rozefield", "Server", "packs"));
+                if (Directory.Exists(Path.GetDirectoryName(rel))) return rel;
+            }
+            catch { }
+            return @"H:\Backup\Rozefield\Server\packs";
+        }
         private FileSystemWatcher _watcher;
         private DateTime _lastChange = DateTime.MinValue;
         private volatile bool _dirty = false;
@@ -178,22 +276,32 @@ namespace OverfieldBuilder
             }
         }
 
-        public void SaveSceneAndExport(List<HikariEntity> entities, int sceneId)
+        public void SaveSceneAndExport(List<HikariEntity> entities, int sceneId, List<RemovedOverfieldAsset> removedAssets = null)
         {
             Directory.CreateDirectory(ScenesDir);
             EnsurePackJson();
             _ignoreUntil = DateTime.UtcNow.AddMilliseconds(600);
 
-            // 1. Save full HikariEngine scene file (preserves all components, animations, actions, dialogues)
+            var added = new List<HikariEntity>();
+            var modified = new List<HikariEntity>();
+            foreach (var e in entities)
+            {
+                e.SyncFromInstance();
+                if (e.IsOverfieldAsset) modified.Add(e);
+                else added.Add(e);
+            }
+            var removed = removedAssets ?? new List<RemovedOverfieldAsset>();
+
+            // 1. Save full HikariEngine scene file (added entities + OverField asset overrides + removed items)
             var sb = new StringBuilder();
             sb.AppendLine("{");
             sb.AppendLine($"  \"scene_id\": {sceneId},");
             sb.AppendLine($"  \"name\": \"{Esc(ActiveScene)}\",");
+
             sb.AppendLine("  \"entities\": [");
-            for (int i = 0; i < entities.Count; i++)
+            for (int i = 0; i < added.Count; i++)
             {
-                var e = entities[i];
-                e.SyncFromInstance();
+                var e = added[i];
                 sb.AppendLine("    {");
                 sb.AppendLine($"      \"uid\": \"{Esc(e.Uid)}\",");
                 sb.AppendLine($"      \"name\": \"{Esc(e.Name)}\",");
@@ -221,19 +329,49 @@ namespace OverfieldBuilder
                 }
                 sb.AppendLine("]");
                 sb.Append("    }");
-                if (i < entities.Count - 1) sb.Append(",");
+                if (i < added.Count - 1) sb.Append(",");
+                sb.AppendLine();
+            }
+            sb.AppendLine("  ],");
+
+            sb.AppendLine("  \"modified_assets\": [");
+            for (int i = 0; i < modified.Count; i++)
+            {
+                var m = modified[i];
+                sb.AppendLine("    {");
+                sb.AppendLine($"      \"uid\": \"{Esc(m.Uid)}\",");
+                sb.AppendLine($"      \"name\": \"{Esc(m.Name)}\",");
+                sb.AppendLine($"      \"path\": \"{Esc(m.OriginalPath)}\",");
+                sb.AppendLine($"      \"pos\": [{F(m.Pos.x)}, {F(m.Pos.y)}, {F(m.Pos.z)}],");
+                sb.AppendLine($"      \"rot\": [{F(m.RotEuler.x)}, {F(m.RotEuler.y)}, {F(m.RotEuler.z)}],");
+                sb.AppendLine($"      \"scale\": [{F(m.Scale.x)}, {F(m.Scale.y)}, {F(m.Scale.z)}],");
+                sb.AppendLine($"      \"orig_pos\": [{F(m.OriginalPos.x)}, {F(m.OriginalPos.y)}, {F(m.OriginalPos.z)}],");
+                sb.AppendLine($"      \"orig_rot\": [{F(m.OriginalRotEuler.x)}, {F(m.OriginalRotEuler.y)}, {F(m.OriginalRotEuler.z)}],");
+                sb.AppendLine($"      \"orig_scale\": [{F(m.OriginalScale.x)}, {F(m.OriginalScale.y)}, {F(m.OriginalScale.z)}]");
+                sb.Append("    }");
+                if (i < modified.Count - 1) sb.Append(",");
+                sb.AppendLine();
+            }
+            sb.AppendLine("  ],");
+
+            sb.AppendLine("  \"removed_assets\": [");
+            for (int i = 0; i < removed.Count; i++)
+            {
+                var rem = removed[i];
+                sb.Append($"    {{\"path\": \"{Esc(rem.Path)}\", \"name\": \"{Esc(rem.Name)}\"}}");
+                if (i < removed.Count - 1) sb.Append(",");
                 sb.AppendLine();
             }
             sb.AppendLine("  ]");
             sb.AppendLine("}");
             File.WriteAllText(SceneFilePath, sb.ToString(), Encoding.UTF8);
 
-            // 2. Also export Rozefield-compatible areas/<scene>.json, npcs/*.json, dialogue/*.json
-            ExportRozefieldPackFiles(entities, sceneId);
-            LastEvent = $"Saved & exported {entities.Count} entities ({DateTime.Now:HH:mm:ss})";
+            // 2. Export Rozefield-compatible areas/<scene>.json, npcs/*.json, dialogue/*.json
+            ExportRozefieldPackFiles(added, modified, removed, sceneId);
+            LastEvent = $"Saved {added.Count} added, {modified.Count} moved, {removed.Count} removed ({DateTime.Now:HH:mm:ss})";
         }
 
-        private void ExportRozefieldPackFiles(List<HikariEntity> entities, int sceneId)
+        private void ExportRozefieldPackFiles(List<HikariEntity> entities, List<HikariEntity> modified, List<RemovedOverfieldAsset> removed, int sceneId)
         {
             string areasDir = Path.Combine(PackDir, "areas");
             string npcsDir = Path.Combine(PackDir, "npcs");
@@ -246,6 +384,9 @@ namespace OverfieldBuilder
             var spawns = new List<string>();
             var chests = new List<string>();
             var triggers = new List<string>();
+            var props = new List<string>();
+            var modList = new List<string>();
+            var remList = new List<string>();
             string entryJson = "{\"x\": 0, \"y\": 0, \"z\": 0}";
 
             foreach (var e in entities)
@@ -280,6 +421,10 @@ namespace OverfieldBuilder
                 {
                     entryJson = $"{{\"x\": {sx}, \"y\": {sy}, \"z\": {sz}}}";
                 }
+                else
+                {
+                    props.Add($"{{\"name\": \"{Esc(e.Name)}\", \"prefab\": \"{Esc(e.PrefabPath)}\", \"pos\": [{F(e.Pos.x)}, {F(e.Pos.y)}, {F(e.Pos.z)}], \"rot\": [{F(e.RotEuler.x)}, {F(e.RotEuler.y)}, {F(e.RotEuler.z)}], \"scale\": [{F(e.Scale.x)}, {F(e.Scale.y)}, {F(e.Scale.z)}]}}");
+                }
 
                 if (e.HasDialogue && e.Lines.Count > 0)
                 {
@@ -302,54 +447,107 @@ namespace OverfieldBuilder
                 }
             }
 
+            foreach (var m in modified)
+            {
+                modList.Add($"{{\"path\": \"{Esc(m.OriginalPath)}\", \"pos\": [{F(m.Pos.x)}, {F(m.Pos.y)}, {F(m.Pos.z)}], \"rot\": [{F(m.RotEuler.x)}, {F(m.RotEuler.y)}, {F(m.RotEuler.z)}], \"scale\": [{F(m.Scale.x)}, {F(m.Scale.y)}, {F(m.Scale.z)}]}}");
+            }
+            foreach (var r in removed)
+            {
+                remList.Add($"\"{Esc(r.Path)}\"");
+            }
+
             string areaJson =
                 $"{{\n  \"id\": \"{Esc(ActiveScene)}\",\n  \"map\": {sceneId},\n  \"name\": {{\"en\": \"{Esc(ActiveScene)}\"}},\n" +
                 $"  \"npcs\": [{string.Join(", ", npcs)}],\n" +
                 $"  \"spawns\": [{string.Join(", ", spawns)}],\n" +
                 $"  \"chests\": [{string.Join(", ", chests)}],\n" +
                 $"  \"triggers\": [{string.Join(", ", triggers)}],\n" +
+                $"  \"props\": [{string.Join(", ", props)}],\n" +
+                $"  \"modified_assets\": [{string.Join(", ", modList)}],\n" +
+                $"  \"removed_assets\": [{string.Join(", ", remList)}],\n" +
                 $"  \"entry\": {entryJson}\n}}\n";
             File.WriteAllText(Path.Combine(areasDir, ActiveScene + ".json"), areaJson, Encoding.UTF8);
         }
 
-        public List<HikariEntity> LoadScene()
+        public List<HikariEntity> LoadScene() => LoadSceneData().Entities;
+
+        public HikariSceneData LoadSceneData()
         {
-            var list = new List<HikariEntity>();
-            if (!File.Exists(SceneFilePath)) return list;
+            var data = new HikariSceneData();
+            if (!File.Exists(SceneFilePath)) return data;
             try
             {
                 string txt = File.ReadAllText(SceneFilePath, Encoding.UTF8);
-                int idx = txt.IndexOf("\"entities\"", StringComparison.Ordinal);
-                if (idx < 0) return list;
-                int pos = txt.IndexOf('[', idx);
-                if (pos < 0) return list;
-
-                // Lightweight block parser for entity objects
-                int depth = 0, objStart = -1;
-                for (int i = pos + 1; i < txt.Length; i++)
+                foreach (var block in ExtractObjectBlocks(txt, "\"entities\""))
                 {
-                    char c = txt[i];
-                    if (c == '{') { if (depth == 0) objStart = i; depth++; }
-                    else if (c == '}')
-                    {
-                        depth--;
-                        if (depth == 0 && objStart >= 0)
-                        {
-                            string block = txt.Substring(objStart, i - objStart + 1);
-                            var ent = ParseEntityBlock(block);
-                            if (ent != null) list.Add(ent);
-                            objStart = -1;
-                        }
-                    }
-                    else if (c == ']' && depth == 0) break;
+                    var ent = ParseEntityBlock(block);
+                    if (ent != null) data.Entities.Add(ent);
                 }
-                LastEvent = $"Hot-Reloaded {list.Count} entities ({DateTime.Now:HH:mm:ss})";
+                foreach (var block in ExtractObjectBlocks(txt, "\"modified_assets\""))
+                {
+                    string path = Str(block, "\"path\"");
+                    if (string.IsNullOrEmpty(path)) continue;
+                    data.ModifiedAssets.Add(new HikariEntity
+                    {
+                        Uid = Str(block, "\"uid\"") ?? Guid.NewGuid().ToString("N").Substring(0, 8),
+                        Name = Str(block, "\"name\"") ?? "OverField Asset",
+                        Kind = "overfield_asset",
+                        IsOverfieldAsset = true,
+                        OriginalPath = path,
+                        Pos = Vec3(block, "\"pos\"", Vector3.zero),
+                        RotEuler = Vec3(block, "\"rot\"", Vector3.zero),
+                        Scale = Vec3(block, "\"scale\"", Vector3.one),
+                        OriginalPos = Vec3(block, "\"orig_pos\"", Vector3.zero),
+                        OriginalRotEuler = Vec3(block, "\"orig_rot\"", Vector3.zero),
+                        OriginalScale = Vec3(block, "\"orig_scale\"", Vector3.one),
+                    });
+                }
+                foreach (var block in ExtractObjectBlocks(txt, "\"removed_assets\""))
+                {
+                    string path = Str(block, "\"path\"");
+                    if (string.IsNullOrEmpty(path)) continue;
+                    data.RemovedAssets.Add(new RemovedOverfieldAsset
+                    {
+                        Path = path,
+                        Name = Str(block, "\"name\"") ?? path,
+                    });
+                }
+                LastEvent = $"Loaded {data.Entities.Count} added, {data.ModifiedAssets.Count} moved, {data.RemovedAssets.Count} removed ({DateTime.Now:HH:mm:ss})";
             }
             catch (Exception ex)
             {
                 LastEvent = $"Load err: {ex.Message}";
             }
-            return list;
+            return data;
+        }
+
+        private static List<string> ExtractObjectBlocks(string txt, string arrayKey)
+        {
+            var blocks = new List<string>();
+            int idx = txt.IndexOf(arrayKey, StringComparison.Ordinal);
+            if (idx < 0) return blocks;
+            int pos = txt.IndexOf('[', idx);
+            if (pos < 0) return blocks;
+            int depth = 0, objStart = -1;
+            bool inStr = false;
+            for (int i = pos + 1; i < txt.Length; i++)
+            {
+                char c = txt[i];
+                if (c == '"' && (i == 0 || txt[i - 1] != '\\')) { inStr = !inStr; continue; }
+                if (inStr) continue;
+                if (c == '{') { if (depth == 0) objStart = i; depth++; }
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0 && objStart >= 0)
+                    {
+                        blocks.Add(txt.Substring(objStart, i - objStart + 1));
+                        objStart = -1;
+                    }
+                }
+                else if (c == ']' && depth == 0) break;
+            }
+            return blocks;
         }
 
         private static HikariEntity ParseEntityBlock(string b)

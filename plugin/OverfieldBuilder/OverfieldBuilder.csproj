@@ -6,7 +6,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
-    <BepDir>H:\Backup\Overfield\_archive\removed_bepinex\BepInEx</BepDir>
+    <BepDir Condition="'$(BepDir)' == ''">$(MSBuildThisFileDirectory)..\..\Client\BepInEx</BepDir>
   </PropertyGroup>
 
   <ItemGroup>

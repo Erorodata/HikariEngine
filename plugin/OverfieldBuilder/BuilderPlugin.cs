@@ -1,15 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using BepInEx;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
 using Il2CppInterop.Runtime.Injection;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using YooAsset;
 
 namespace OverfieldBuilder
 {
-    [BepInPlugin("com.rozefield.hikariengine", "HikariEngine Native 3D Engine", "3.0.0")]
+    [BepInPlugin("com.rozefield.hikariengine", "HikariEngine Native 3D Engine", "4.0.0")]
     public class BuilderPlugin : BasePlugin
     {
         internal static ManualLogSource LogSrc;
@@ -21,18 +23,33 @@ namespace OverfieldBuilder
             UnityEngine.Object.DontDestroyOnLoad(go);
             go.hideFlags = HideFlags.HideAndDontSave;
             go.AddComponent<BuilderBehaviour>();
-            Log.LogInfo("HikariEngine v3.0 Native 3D Engine loaded! F10=UI | F6=Free-Cam | G/R/S=Blender Transform | Ctrl+G=Play Test");
+            Log.LogInfo("HikariEngine v4.0 Native 3D Engine loaded (No Web, Default Top-Down Camera, OverField Asset Position Edit & Add/Remove Items).");
         }
     }
 
     internal struct LibraryItem
     {
-        public string Category; // Props | NPCs | Animations | Actions | Dialogues
+        public string Category; // OverField | Props | NPCs | Animations | Actions | Dialogues
         public string Label;
         public string Kind;     // prop | npc | spawn | chest | trigger | entry | anim | action | dialogue
         public int DefaultId;
         public string AssetOrValue;
         public Color Tint;
+    }
+
+    internal struct OverfieldMapEntry
+    {
+        public string Label;
+        public int SceneId;
+        public string ScenePath;
+        public Vector3 DefaultTopDownCenter;
+    }
+
+    internal struct SceneAssetRef
+    {
+        public string Name;
+        public string Path;
+        public GameObject Go;
     }
 
     public class BuilderBehaviour : MonoBehaviour
@@ -43,18 +60,44 @@ namespace OverfieldBuilder
         private readonly BlenderGizmoController _gizmo = new BlenderGizmoController();
         private readonly ViewportGizmo _vpGizmo = new ViewportGizmo();
         private readonly List<HikariEntity> _entities = new List<HikariEntity>();
+        private readonly List<RemovedOverfieldAsset> _removedAssets = new List<RemovedOverfieldAsset>();
+        private readonly List<SceneAssetRef> _scannedOverfieldAssets = new List<SceneAssetRef>();
+        private readonly Stack<RemovedOverfieldAsset> _removedUndo = new Stack<RemovedOverfieldAsset>();
         private Texture2D _lineTex;
 
         private bool _uiVisible = true;
-        private bool _offlineMode = true; // Auto-boots directly into Offline 3D Engine (zero server required!)
+        private bool _offlineMode = true; // Pure native offline 3D Engine (zero web, zero server required)
         private bool _autoBootDone = false;
         private float _bootTimer = 0f;
         private float _uiSuppressTimer = 0f;
-        private bool _playMode = false; // CryEngine WYSIWYP Play-In-Editor
-        private bool _freeCam = false;
-        private float _yaw, _pitch;
-        private Vector3 _camPos;
-        private float _flySpeed = 12f;
+        private bool _playMode = false;
+
+        // Camera State — DEFAULT: Top-Down
+        private bool _topDownCam = true;
+        private bool _freeCam = true;
+        private float _yaw = 0f;
+        private float _pitch = 89f;
+        private Vector3 _camPos = new Vector3(0f, 32f, 0f);
+        private float _flySpeed = 16f;
+        private Vector3 _lastPanMouse;
+        private bool _isPanning = false;
+
+        // Map Loader State
+        private bool _showMapMenu = false;
+        private bool _inOverfieldMap = false;
+        private string _loadedMapLabel = "Empty Map";
+        private SceneHandle _pendingSceneHandle;
+        private Vector3 _pendingSceneCenter = Vector3.zero;
+        private string _pendingSceneLabel = "";
+
+        private static readonly OverfieldMapEntry[] _overfieldMaps = new[]
+        {
+            new OverfieldMapEntry { Label = "Rota Plaza (Home)", SceneId = 9999, ScenePath = "Assets/Scenes/Home/Scene/Home_Day_001_Modify.unity", DefaultTopDownCenter = new Vector3(0f, 2f, 0f) },
+            new OverfieldMapEntry { Label = "Garden (Battle001)", SceneId = 1, ScenePath = "Assets/Scenes/SceneBattle001/Scene/白天/SceneBattle001_Day.unity", DefaultTopDownCenter = new Vector3(6.38f, 1f, 48.21f) },
+            new OverfieldMapEntry { Label = "Behaim (Battle002_1)", SceneId = 2, ScenePath = "Assets/Scenes/SceneBattle002/Scene/SceneBattle002_1.unity", DefaultTopDownCenter = new Vector3(-12.75f, 167.08f, 63.81f) },
+            new OverfieldMapEntry { Label = "Behaim Reverse (Battle002_2)", SceneId = 4, ScenePath = "Assets/Scenes/SceneBattle002/Scene/SceneBattle002_2_blue_v2.unity", DefaultTopDownCenter = new Vector3(58.47f, 427.29f, 6.28f) },
+            new OverfieldMapEntry { Label = "Starlight (Battle003)", SceneId = 3, ScenePath = "Assets/Scenes/SceneBattle003/Scene/SceneBattle003_Day.unity", DefaultTopDownCenter = new Vector3(-6.76f, 58.15f, -0.64f) },
+        };
 
         private int _selIdx = -1;
         private int _sceneId = 1;
@@ -62,10 +105,12 @@ namespace OverfieldBuilder
         private string _sceneInput = "new_map_1";
         private string _customPrefabInput = "";
         private string _searchInput = "";
-        private string _status = "Ready — Click 'New Empty Map' to start building offline!";
+        private string _hierSearchInput = "";
+        private int _hierTab = 0; // 0 = Added/Edited, 1 = OverField Assets, 2 = Removed
+        private string _status = "HikariEngine v4.0 Ready — Top-Down Camera Active (No Web).";
 
         // Library tabs & Drag-and-Drop state
-        private readonly string[] _libTabs = { "Props", "NPCs", "Animations", "Actions", "Dialogues" };
+        private readonly string[] _libTabs = { "OverField", "Props", "NPCs", "Animations", "Actions", "Dialogues" };
         private int _libTab = 0;
         private readonly List<LibraryItem> _library = new List<LibraryItem>();
         private LibraryItem? _dragging = null;
@@ -76,6 +121,7 @@ namespace OverfieldBuilder
         private int _talkLineIdx = 0;
 
         private GameObject _sandboxRoot;
+        private GameObject _camRoot;
         private Camera _engineCam;
         private static Shader _urpShader;
 
@@ -122,7 +168,20 @@ namespace OverfieldBuilder
 
         private void BuildDefaultLibrary()
         {
-            // Props & World Primitives / OverField YooAsset Prefabs
+            // Verified OverField YooAsset Furniture & Item Prefabs
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Light Table", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/光的家具/Furniture_Light_Table.prefab", Tint = new Color(0.85f, 0.80f, 0.65f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "School Chair", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/学校世界家具/Furniture_SceneSchool_Prop_Chair.prefab", Tint = new Color(0.75f, 0.62f, 0.48f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Garden Bench", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/庭院世界家具/庭院_TestSceneBattle001_Bench.prefab", Tint = new Color(0.60f, 0.72f, 0.56f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Book Stack", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/学校世界家具/Furniture_Scene_School_Prop_Stationery_Book_Group_a.prefab", Tint = new Color(0.68f, 0.54f, 0.72f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Treehouse Lamp", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/10栗木树屋/deng.prefab", Tint = new Color(0.95f, 0.85f, 0.45f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Wood Bench", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/10栗木树屋/muchangyi.prefab", Tint = new Color(0.66f, 0.48f, 0.32f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Treehouse Tree", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/10栗木树屋/shu.prefab", Tint = new Color(0.32f, 0.68f, 0.36f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Wood Crate", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/10栗木树屋/xiangzi.prefab", Tint = new Color(0.72f, 0.55f, 0.34f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Mailbox", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/10栗木树屋/xintong.prefab", Tint = new Color(0.84f, 0.36f, 0.36f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Ancient Guqin", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Furniture/23中国汉字/Furniture_AncientInstrument_Guqin.prefab", Tint = new Color(0.55f, 0.38f, 0.28f) });
+            _library.Add(new LibraryItem { Category = "OverField", Label = "Plant Parasol", Kind = "prop", DefaultId = 0, AssetOrValue = "Assets/ResBundle/Model/Umbrella/Plant/Umbrella_Plant_01.prefab", Tint = new Color(0.36f, 0.80f, 0.46f) });
+
+            // Props & World Primitives
             _library.Add(new LibraryItem { Category = "Props", Label = "Floor Block", Kind = "prop", DefaultId = 0, AssetOrValue = "PRIM:Cube:4,0.4,4", Tint = new Color(0.45f, 0.50f, 0.58f) });
             _library.Add(new LibraryItem { Category = "Props", Label = "Wall Panel", Kind = "prop", DefaultId = 0, AssetOrValue = "PRIM:Cube:4,3,0.4", Tint = new Color(0.62f, 0.66f, 0.72f) });
             _library.Add(new LibraryItem { Category = "Props", Label = "Pillar", Kind = "prop", DefaultId = 0, AssetOrValue = "PRIM:Cylinder:0.8,3.5,0.8", Tint = new Color(0.75f, 0.72f, 0.66f) });
@@ -131,21 +190,21 @@ namespace OverfieldBuilder
             _library.Add(new LibraryItem { Category = "Props", Label = "Trigger Zone", Kind = "trigger", DefaultId = 900012, AssetOrValue = "PRIM:Sphere:2.5,2.5,2.5", Tint = new Color(0.60f, 0.36f, 0.95f) });
             _library.Add(new LibraryItem { Category = "Props", Label = "Map Entry Point", Kind = "entry", DefaultId = 0, AssetOrValue = "PRIM:Cylinder:1.2,0.2,1.2", Tint = new Color(0.18f, 0.84f, 0.48f) });
 
-            // NPCs (drag into 3D scene)
+            // NPCs
             _library.Add(new LibraryItem { Category = "NPCs", Label = "Mira (Scout)", Kind = "npc", DefaultId = 90001, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.08f, 0.78f, 0.86f) });
             _library.Add(new LibraryItem { Category = "NPCs", Label = "Shopkeeper NPC", Kind = "npc", DefaultId = 90002, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.20f, 0.68f, 0.96f) });
             _library.Add(new LibraryItem { Category = "NPCs", Label = "Quest Giver NPC", Kind = "npc", DefaultId = 90003, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.95f, 0.62f, 0.20f) });
             _library.Add(new LibraryItem { Category = "NPCs", Label = "Guard NPC", Kind = "npc", DefaultId = 90004, AssetOrValue = "PRIM:Capsule:0.7,1.0,0.7", Tint = new Color(0.45f, 0.82f, 0.55f) });
 
-            // Snowdrop Drag-Drop Animations (drop onto Inspector / NPC)
+            // Animations
             foreach (var clip in new[] { "Idle", "Wave", "Talk", "Sit", "Cheer", "Walk", "Run", "Attack" })
                 _library.Add(new LibraryItem { Category = "Animations", Label = clip, Kind = "anim", AssetOrValue = clip, Tint = new Color(0.30f, 0.72f, 0.95f) });
 
-            // Snowdrop Drag-Drop Actions / Behaviors (drop onto Inspector / NPC)
+            // Actions
             foreach (var act in new[] { "Stand", "Patrol", "Shop", "QuestGiver", "TriggerZone", "Teleport" })
                 _library.Add(new LibraryItem { Category = "Actions", Label = act, Kind = "action", AssetOrValue = act, Tint = new Color(0.92f, 0.60f, 0.22f) });
 
-            // Snowdrop Drag-Drop Dialogue Presets (drop onto Inspector / NPC)
+            // Dialogues
             _library.Add(new LibraryItem { Category = "Dialogues", Label = "Greeting Dialogue", Kind = "dialogue", DefaultId = 900011, AssetOrValue = "Welcome to our new realm, Captain!", Tint = new Color(0.55f, 0.42f, 0.92f) });
             _library.Add(new LibraryItem { Category = "Dialogues", Label = "Quest Intro Dialogue", Kind = "dialogue", DefaultId = 900012, AssetOrValue = "Monsters appeared past the bridge. Can you help?", Tint = new Color(0.55f, 0.42f, 0.92f) });
             _library.Add(new LibraryItem { Category = "Dialogues", Label = "Shop Welcome", Kind = "dialogue", DefaultId = 900013, AssetOrValue = "Take a look at my finest gear and supplies!", Tint = new Color(0.55f, 0.42f, 0.92f) });
@@ -155,7 +214,7 @@ namespace OverfieldBuilder
 
         private void Update()
         {
-            // Offline-first auto-boot: enter clean 3D engine automatically without needing any game server!
+            // Offline-first auto-boot directly into Top-Down 3D Engine (zero web, zero server required)
             if (_offlineMode && !_autoBootDone)
             {
                 _bootTimer += Time.unscaledDeltaTime;
@@ -163,7 +222,7 @@ namespace OverfieldBuilder
                 {
                     _autoBootDone = true;
                     CreateEmptyMap();
-                    _status = "Offline 3D Engine Ready (no server required) — Drag & drop Assets/NPCs from Library!";
+                    _status = "HikariEngine v4.0 Ready — Default Top-Down Camera | Click OverField Maps to edit OverField scenes!";
                 }
             }
             if (_offlineMode && _autoBootDone)
@@ -176,29 +235,44 @@ namespace OverfieldBuilder
                 }
             }
 
+            // Poll async OverField scene load completion
+            if (_pendingSceneHandle != null && _pendingSceneHandle.IsDone)
+            {
+                var h = _pendingSceneHandle;
+                _pendingSceneHandle = null;
+                if (h.Status == EOperationStatus.Succeed)
+                {
+                    FinishOverfieldSceneLoad(_pendingSceneLabel, _pendingSceneCenter);
+                }
+                else
+                {
+                    _status = $"OverField scene load failed: {h.LastError}";
+                }
+            }
+
             if (Input.GetKeyDown(KeyCode.F10)) _uiVisible = !_uiVisible;
             if ((Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) && Input.GetKeyDown(KeyCode.G))
             {
                 _playMode = !_playMode;
                 _talkingNpc = null;
-                _status = _playMode ? "PLAY TEST (WYSIWYP): Move near any NPC & press E to talk! Ctrl+G to return." : "Returned to Editor Mode";
+                _status = _playMode ? "PLAY TEST (WYSIWYP): Move near NPC & press E to talk | Ctrl+G to return" : "Returned to Editor Mode";
             }
 
-            // Snowdrop Live Hot-Reload check (zero restart!)
+            // Live Hot-Reload check
             if (_hotReload.ConsumeHotReloadReady())
                 HotReloadSceneInPlace();
 
             if (_playMode)
             {
-                UpdateFreeCam();
+                UpdateCamera();
                 UpdatePlayModeInteract();
                 return;
             }
 
             bool typingInText = GUIUtility.keyboardControl != 0;
 
-            if (Input.GetKeyDown(KeyCode.F6) && !typingInText) ToggleFreeCam();
-            if (_freeCam) UpdateFreeCam();
+            if (Input.GetKeyDown(KeyCode.F6) && !typingInText) ToggleCameraMode();
+            if (_freeCam && !typingInText) UpdateCamera();
 
             // Blender-style modal transforms (G / R / S + X/Y/Z + Ctrl snap)
             _gizmo.Update(Selected, !typingInText && !_dragging.HasValue);
@@ -206,9 +280,14 @@ namespace OverfieldBuilder
             if (!typingInText && !_gizmo.IsModalActive)
             {
                 if ((Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) && Input.GetKeyDown(KeyCode.Z))
-                    _status = _gizmo.PerformUndo();
+                {
+                    if (_removedUndo.Count > 0 && Input.GetKey(KeyCode.LeftShift))
+                        RestoreLastRemovedAsset();
+                    else
+                        _status = _gizmo.PerformUndo();
+                }
 
-                if ((Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) && Input.GetKeyDown(KeyCode.D) && Selected != null)
+                if ((Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) && Input.GetKeyDown(KeyCode.D) && Selected != null && !Selected.IsOverfieldAsset)
                 {
                     var dup = DuplicateEntity(Selected);
                     _gizmo.BeginModal(dup, GizmoMode.Grab);
@@ -219,11 +298,11 @@ namespace OverfieldBuilder
                     FocusCameraOn(Selected.Instance.transform.position);
 
                 if (Input.GetKeyDown(KeyCode.Delete) && Selected != null)
-                    DeleteSelected();
+                    DeleteOrRemoveSelected();
 
-                // Left-click in 3D viewport to select placed entity
+                // Left-click in 3D viewport to select placed entity OR any OverField scene asset
                 if (Input.GetMouseButtonDown(0) && !_dragging.HasValue && IsMouseInViewport())
-                    TrySelectEntityAtMouse();
+                    TrySelectEntityOrOverfieldAssetAtMouse();
             }
 
             // Handle Drag-and-Drop release from Library onto 3D Viewport or Right Inspector
@@ -238,19 +317,19 @@ namespace OverfieldBuilder
         {
             if (!_uiVisible) return true;
             Vector2 m = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
-            return m.x > 234 && m.x < Screen.width - 324 && m.y > 46 && m.y < Screen.height - 186;
+            if (_showMapMenu && m.y < 84) return false;
+            return m.x > 256 && m.x < Screen.width - 332 && m.y > 46 && m.y < Screen.height - 186;
         }
 
         private bool IsMouseInInspector()
         {
             if (!_uiVisible) return false;
             Vector2 m = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
-            return m.x >= Screen.width - 324 && m.y > 46 && m.y < Screen.height - 186;
+            return m.x >= Screen.width - 332 && m.y > 46 && m.y < Screen.height - 186;
         }
 
         private void CompleteDragDrop(LibraryItem item)
         {
-            // Dropping a Component (Animation / Action / Dialogue) onto Inspector or selected entity
             if (item.Kind == "anim" || item.Kind == "action" || item.Kind == "dialogue")
             {
                 var ent = Selected;
@@ -268,13 +347,13 @@ namespace OverfieldBuilder
                 return;
             }
 
-            // Dropping a 3D Prop / NPC / Chest / Trigger into the 3D Viewport
             if (IsMouseInViewport() || !IsMouseInInspector())
             {
                 Vector3 dropPos = RaycastFromMouse();
                 var ent = SpawnEntityFromItem(item, dropPos);
                 _selIdx = _entities.IndexOf(ent);
-                _status = $"Dropped {ent.Name} at ({(int)(dropPos.x * 100)}, {(int)(dropPos.y * 100)}, {(int)(dropPos.z * 100)}) — press G/R/S to transform!";
+                _hierTab = 0;
+                _status = $"Added {ent.Name} at ({dropPos.x:0.0}, {dropPos.y:0.0}, {dropPos.z:0.0}) — drag Gizmo or press G/R/S!";
             }
         }
 
@@ -283,26 +362,126 @@ namespace OverfieldBuilder
             var cam = ActiveCam;
             if (cam == null) return Vector3.zero;
             Ray ray = cam.ScreenPointToRay(Input.mousePosition);
-            if (Physics.Raycast(ray, out RaycastHit hit, 200f)) return hit.point;
-            return cam.transform.position + ray.direction * 8f;
+            if (Physics.Raycast(ray, out RaycastHit hit, 500f)) return hit.point;
+            // Intersect horizontal plane at ground Y=0 (or current target elevation)
+            float planeY = _inOverfieldMap ? (_camPos.y - 25f) : 0f;
+            if (Mathf.Abs(ray.direction.y) > 0.001f)
+            {
+                float t = (planeY - ray.origin.y) / ray.direction.y;
+                if (t > 0.5f && t < 500f) return ray.origin + ray.direction * t;
+            }
+            return cam.transform.position + ray.direction * 14f;
         }
 
-        private void TrySelectEntityAtMouse()
+        private Vector3 GetViewportCenterDropPos()
+        {
+            var cam = ActiveCam;
+            if (cam == null) return Vector3.zero;
+            Ray ray = new Ray(cam.transform.position, cam.transform.forward);
+            if (Physics.Raycast(ray, out RaycastHit hit, 500f)) return hit.point;
+            if (_topDownCam) return new Vector3(cam.transform.position.x, 0f, cam.transform.position.z);
+            return cam.transform.position + cam.transform.forward * 8f;
+        }
+
+        private void TrySelectEntityOrOverfieldAssetAtMouse()
         {
             var cam = ActiveCam;
             if (cam == null) return;
             Ray ray = cam.ScreenPointToRay(Input.mousePosition);
-            if (!Physics.Raycast(ray, out RaycastHit hit, 200f) || hit.collider == null) return;
-            Transform t = hit.collider.transform;
-            for (int i = 0; i < _entities.Count; i++)
+
+            // 1. Physics raycast first (fast and exact for objects with Colliders)
+            if (Physics.Raycast(ray, out RaycastHit hit, 600f) && hit.collider != null)
             {
-                if (_entities[i].Instance != null && (t == _entities[i].Instance.transform || t.IsChildOf(_entities[i].Instance.transform)))
+                Transform t = hit.collider.transform;
+                // Check tracked entities first
+                for (int i = 0; i < _entities.Count; i++)
                 {
-                    _selIdx = i;
-                    _status = $"Selected {_entities[i].Name}";
+                    if (_entities[i].Instance != null && (t == _entities[i].Instance.transform || t.IsChildOf(_entities[i].Instance.transform)))
+                    {
+                        _selIdx = i;
+                        _status = $"Selected {_entities[i].Name}";
+                        return;
+                    }
+                }
+                // Check if this is an existing OverField scene object (exclude sandbox ground/grid/Hikari objects)
+                GameObject hitGo = PickEditableOverfieldRoot(t.gameObject);
+                if (hitGo != null)
+                {
+                    SelectOrWrapOverfieldAsset(hitGo);
                     return;
                 }
             }
+
+            // 2. Fallback: Renderer bounds ray intersection for OverField assets without Colliders
+            float bestDist = float.MaxValue;
+            GameObject bestGo = null;
+            for (int i = 0; i < _scannedOverfieldAssets.Count; i++)
+            {
+                var go = _scannedOverfieldAssets[i].Go;
+                if (go == null || !go.activeInHierarchy) continue;
+                var r = go.GetComponent<Renderer>();
+                if (r == null) continue;
+                if (r.bounds.IntersectRay(ray, out float dist) && dist > 0.2f && dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestGo = go;
+                }
+            }
+            if (bestGo != null)
+                SelectOrWrapOverfieldAsset(bestGo);
+        }
+
+        private GameObject PickEditableOverfieldRoot(GameObject go)
+        {
+            if (go == null) return null;
+            if (go.name.StartsWith("Hikari")) return null;
+            if (_sandboxRoot != null && go.transform.IsChildOf(_sandboxRoot.transform)) return null;
+            // Walk up to nearest reasonable asset root (stop before scene category header like "----背景")
+            Transform cur = go.transform;
+            while (cur.parent != null)
+            {
+                string pn = cur.parent.name;
+                if (pn.StartsWith("---") || pn.Contains("Scene") || pn == "Root" || cur.parent.parent == null)
+                    break;
+                cur = cur.parent;
+            }
+            return cur.gameObject;
+        }
+
+        private HikariEntity SelectOrWrapOverfieldAsset(GameObject go)
+        {
+            if (go == null) return null;
+            for (int i = 0; i < _entities.Count; i++)
+            {
+                if (_entities[i].Instance == go)
+                {
+                    _selIdx = i;
+                    _status = $"Selected OverField asset '{go.name}' (G/R/S or Gizmo to move, Del to remove)";
+                    return _entities[i];
+                }
+            }
+
+            string path = HikariEntity.GetHierarchyPath(go.transform);
+            var ent = new HikariEntity
+            {
+                Name = go.name,
+                Kind = "overfield_asset",
+                TargetId = 0,
+                IsOverfieldAsset = true,
+                OriginalPath = path,
+                OriginalPos = go.transform.position,
+                OriginalRotEuler = go.transform.eulerAngles,
+                OriginalScale = go.transform.localScale,
+                Pos = go.transform.position,
+                RotEuler = go.transform.eulerAngles,
+                Scale = go.transform.localScale,
+                HasCollider = go.GetComponentInChildren<Collider>(true) != null,
+                Instance = go,
+            };
+            _entities.Add(ent);
+            _selIdx = _entities.Count - 1;
+            _status = $"Editing OverField asset '{go.name}' — move with Gizmo/G/R/S or press Del to remove!";
+            return ent;
         }
 
         private HikariEntity SpawnEntityFromItem(LibraryItem item, Vector3 pos)
@@ -333,6 +512,7 @@ namespace OverfieldBuilder
 
         private void BuildInstanceForEntity(HikariEntity ent, Color fallbackTint)
         {
+            if (ent.IsOverfieldAsset) return;
             if (ent.Instance != null) UnityEngine.Object.Destroy(ent.Instance);
             GameObject go = null;
 
@@ -359,9 +539,9 @@ namespace OverfieldBuilder
                     {
                         var sc = parts[2].Split(',');
                         if (sc.Length == 3 &&
-                            float.TryParse(sc[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sx) &&
-                            float.TryParse(sc[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sy) &&
-                            float.TryParse(sc[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sz))
+                            float.TryParse(sc[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float sx) &&
+                            float.TryParse(sc[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float sy) &&
+                            float.TryParse(sc[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float sz))
                             defScale = new Vector3(sx, sy, sz);
                     }
                 }
@@ -387,7 +567,7 @@ namespace OverfieldBuilder
                 Kind = src.Kind,
                 TargetId = src.TargetId + 1,
                 PrefabPath = src.PrefabPath,
-                Pos = src.Pos + new Vector3(1f, 0f, 0f),
+                Pos = src.Pos + new Vector3(1.5f, 0f, 0f),
                 RotEuler = src.RotEuler,
                 Scale = src.Scale,
                 HasCollider = src.HasCollider,
@@ -410,24 +590,131 @@ namespace OverfieldBuilder
             return dup;
         }
 
-        private void DeleteSelected()
+        private void DeleteOrRemoveSelected()
         {
             var e = Selected;
             if (e == null) return;
-            if (e.Instance != null) UnityEngine.Object.Destroy(e.Instance);
-            _entities.RemoveAt(_selIdx);
-            _selIdx = Math.Min(_selIdx, _entities.Count - 1);
-            _status = $"Deleted {e.Name}";
+            if (e.IsOverfieldAsset)
+            {
+                if (e.Instance != null) e.Instance.SetActive(false);
+                var rec = new RemovedOverfieldAsset { Path = e.OriginalPath, Name = e.Name, Instance = e.Instance };
+                _removedAssets.Add(rec);
+                _removedUndo.Push(rec);
+                _entities.RemoveAt(_selIdx);
+                _selIdx = Math.Min(_selIdx, _entities.Count - 1);
+                ScanOverfieldSceneAssets();
+                _status = $"Removed OverField item '{e.Name}' (restore anytime in Removed tab or Ctrl+Shift+Z)";
+            }
+            else
+            {
+                if (e.Instance != null) UnityEngine.Object.Destroy(e.Instance);
+                _entities.RemoveAt(_selIdx);
+                _selIdx = Math.Min(_selIdx, _entities.Count - 1);
+                _status = $"Deleted added item '{e.Name}'";
+            }
+        }
+
+        private void RestoreRemovedAsset(int idx)
+        {
+            if (idx < 0 || idx >= _removedAssets.Count) return;
+            var rec = _removedAssets[idx];
+            if (rec.Instance == null) rec.Instance = HikariEntity.FindByHierarchyPath(rec.Path);
+            if (rec.Instance != null) rec.Instance.SetActive(true);
+            _removedAssets.RemoveAt(idx);
+            ScanOverfieldSceneAssets();
+            _status = $"Restored OverField item '{rec.Name}'";
+        }
+
+        private void RestoreLastRemovedAsset()
+        {
+            while (_removedUndo.Count > 0)
+            {
+                var rec = _removedUndo.Pop();
+                int idx = _removedAssets.IndexOf(rec);
+                if (idx >= 0) { RestoreRemovedAsset(idx); return; }
+            }
+        }
+
+        private void LoadOverfieldScene(OverfieldMapEntry map)
+        {
+            try
+            {
+                _sceneId = map.SceneId;
+                _sceneInput = map.Label.Split(' ')[0].ToLowerInvariant() + "_" + map.SceneId;
+                _showMapMenu = false;
+                _pendingSceneLabel = map.Label;
+                _pendingSceneCenter = map.DefaultTopDownCenter;
+                EnsureEngineCamera(map.DefaultTopDownCenter);
+                _pendingSceneHandle = YooAssets.LoadSceneAsync(map.ScenePath, LoadSceneMode.Single);
+                _status = $"Loading OverField map '{map.Label}'...";
+            }
+            catch (Exception ex)
+            {
+                _status = $"Load OverField map err: {ex.Message}";
+            }
+        }
+
+        private void FinishOverfieldSceneLoad(string label, Vector3 center)
+        {
+            _inOverfieldMap = true;
+            _loadedMapLabel = label;
+            if (_sandboxRoot != null) { UnityEngine.Object.Destroy(_sandboxRoot); _sandboxRoot = null; }
+            SuppressGameLoginPopups();
+            DisableNonHikariCameras();
+            EnsureEngineCamera(center);
+            SetTopDownCamera(center, 45f);
+            _entities.Clear();
+            _removedAssets.Clear();
+            _selIdx = -1;
+            ScanOverfieldSceneAssets();
+            _hierTab = 1; // Switch directly to OverField Assets tab
+            _status = $"Loaded OverField '{label}' in Top-Down view — {_scannedOverfieldAssets.Count} editable assets scanned!";
+        }
+
+        private void ScanOverfieldSceneAssets()
+        {
+            _scannedOverfieldAssets.Clear();
+            var seen = new HashSet<int>();
+            try
+            {
+                var renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
+                if (renderers == null) return;
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    var r = renderers[i];
+                    if (r == null || r.gameObject == null || !r.gameObject.activeInHierarchy) continue;
+                    var go = r.gameObject;
+                    if (go.name.StartsWith("Hikari")) continue;
+                    if (_sandboxRoot != null && go.transform.IsChildOf(_sandboxRoot.transform)) continue;
+                    int id = go.GetInstanceID();
+                    if (!seen.Add(id)) continue;
+                    _scannedOverfieldAssets.Add(new SceneAssetRef
+                    {
+                        Name = go.name,
+                        Path = HikariEntity.GetHierarchyPath(go.transform),
+                        Go = go
+                    });
+                    if (_scannedOverfieldAssets.Count >= 1200) break;
+                }
+            }
+            catch { }
         }
 
         private void HotReloadSceneInPlace()
         {
-            var loaded = _hotReload.LoadScene();
+            var data = _hotReload.LoadSceneData();
+
+            // 1. Reconcile added custom entities
             var byUid = new Dictionary<string, HikariEntity>();
-            foreach (var e in _entities) byUid[e.Uid] = e;
+            var keepOverrides = new List<HikariEntity>();
+            foreach (var e in _entities)
+            {
+                if (e.IsOverfieldAsset) keepOverrides.Add(e);
+                else byUid[e.Uid] = e;
+            }
 
             var nextList = new List<HikariEntity>();
-            foreach (var ne in loaded)
+            foreach (var ne in data.Entities)
             {
                 if (byUid.TryGetValue(ne.Uid, out var existing) && existing.Instance != null)
                 {
@@ -447,11 +734,35 @@ namespace OverfieldBuilder
                     nextList.Add(ne);
                 }
             }
-            foreach (var removed in byUid.Values) if (removed.Instance != null) UnityEngine.Object.Destroy(removed.Instance);
+            foreach (var obsolete in byUid.Values) if (obsolete.Instance != null) UnityEngine.Object.Destroy(obsolete.Instance);
+
+            // 2. Apply OverField modified asset positions
+            foreach (var mod in data.ModifiedAssets)
+            {
+                var go = HikariEntity.FindByHierarchyPath(mod.OriginalPath);
+                if (go != null)
+                {
+                    mod.Instance = go;
+                    mod.ApplyToInstance();
+                    nextList.Add(mod);
+                }
+            }
+
+            // 3. Apply OverField removed assets
+            _removedAssets.Clear();
+            foreach (var rem in data.RemovedAssets)
+            {
+                var go = HikariEntity.FindByHierarchyPath(rem.Path);
+                if (go != null) go.SetActive(false);
+                rem.Instance = go;
+                _removedAssets.Add(rem);
+            }
+
             _entities.Clear();
             _entities.AddRange(nextList);
             if (_selIdx >= _entities.Count) _selIdx = _entities.Count - 1;
-            _status = $"[Snowdrop Hot-Reload] {_hotReload.LastEvent}";
+            ScanOverfieldSceneAssets();
+            _status = $"[Hot-Reload] {_hotReload.LastEvent}";
         }
 
         private void SuppressGameLoginPopups()
@@ -469,22 +780,59 @@ namespace OverfieldBuilder
             catch { }
         }
 
+        private void DisableNonHikariCameras()
+        {
+            foreach (var oldCam in UnityEngine.Object.FindObjectsOfType<Camera>())
+            {
+                if (oldCam != null && !oldCam.gameObject.name.StartsWith("Hikari"))
+                    oldCam.enabled = false;
+            }
+        }
+
+        private void EnsureEngineCamera(Vector3 focusCenter)
+        {
+            if (_engineCam != null) return;
+            _camRoot = new GameObject("HikariEngineCamera");
+            _camRoot.tag = "MainCamera";
+            UnityEngine.Object.DontDestroyOnLoad(_camRoot);
+            _engineCam = _camRoot.AddComponent<Camera>();
+            _engineCam.clearFlags = CameraClearFlags.SolidColor;
+            _engineCam.backgroundColor = new Color(0.11f, 0.14f, 0.19f, 1f);
+            _engineCam.cullingMask = ~0;
+            _engineCam.nearClipPlane = 0.1f;
+            _engineCam.farClipPlane = 2000f;
+            _engineCam.depth = 99f;
+            _engineCam.fieldOfView = 55f;
+            SetTopDownCamera(focusCenter, 32f);
+        }
+
+        private void SetTopDownCamera(Vector3 target, float height)
+        {
+            _topDownCam = true;
+            _freeCam = true;
+            _camPos = new Vector3(target.x, target.y + height, target.z);
+            _pitch = 89f;
+            _yaw = 0f;
+            var cam = ActiveCam;
+            if (cam != null)
+            {
+                cam.transform.position = _camPos;
+                cam.transform.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
+            }
+        }
+
         private void CreateEmptyMap()
         {
             try
             {
+                _inOverfieldMap = false;
+                _loadedMapLabel = "Empty Map";
                 if (_sandboxRoot != null) UnityEngine.Object.Destroy(_sandboxRoot);
                 SuppressGameLoginPopups();
+                DisableNonHikariCameras();
 
                 _sandboxRoot = new GameObject("HikariSandboxWorld");
                 UnityEngine.Object.DontDestroyOnLoad(_sandboxRoot);
-
-                // Disable any game title/UI cameras so our dedicated HikariEngine URP camera renders cleanly
-                foreach (var oldCam in UnityEngine.Object.FindObjectsOfType<Camera>())
-                {
-                    if (oldCam != null && !oldCam.gameObject.name.StartsWith("Hikari"))
-                        oldCam.enabled = false;
-                }
 
                 // Ground plane (150m x 150m) with URP material + collider for raycast placement
                 var ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
@@ -494,7 +842,7 @@ namespace OverfieldBuilder
                 ground.transform.localScale = new Vector3(15f, 1f, 15f);
                 ApplyUrpColor(ground, new Color(0.18f, 0.21f, 0.26f, 1f));
 
-                // Blender-style 3D World Grid (2m spacing, -20m..+20m) + Red X / Blue Z origin axes
+                // 3D World Grid (2m spacing, -20m..+20m) + Red X / Blue Z origin axes
                 for (int g = -20; g <= 20; g += 2)
                 {
                     var lx = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -514,33 +862,19 @@ namespace OverfieldBuilder
                     ApplyUrpColor(lz, g == 0 ? new Color(0.25f, 0.52f, 0.92f, 1f) : new Color(0.30f, 0.35f, 0.43f, 1f));
                 }
 
-                // Clean directional sunlight
+                // Directional sunlight
                 var sun = new GameObject("HikariSandboxSun");
                 sun.transform.SetParent(_sandboxRoot.transform, false);
                 sun.transform.rotation = Quaternion.Euler(48f, -35f, 0f);
                 var lt = sun.AddComponent<Light>();
                 lt.type = LightType.Directional; lt.intensity = 1.35f; lt.color = Color.white;
 
-                // Dedicated HikariEngine Camera (cullingMask = Everything, depth = 99)
-                var cg = new GameObject("HikariEngineCamera");
-                cg.tag = "MainCamera";
-                cg.transform.SetParent(_sandboxRoot.transform, false);
-                _engineCam = cg.AddComponent<Camera>();
-                _engineCam.clearFlags = CameraClearFlags.SolidColor;
-                _engineCam.backgroundColor = new Color(0.11f, 0.14f, 0.19f, 1f);
-                _engineCam.cullingMask = ~0;
-                _engineCam.nearClipPlane = 0.1f;
-                _engineCam.farClipPlane = 1000f;
-                _engineCam.depth = 99f;
-                _engineCam.fieldOfView = 60f;
-                _engineCam.transform.position = new Vector3(0f, 7f, -14f);
-                _engineCam.transform.LookAt(Vector3.zero);
-                if (!_freeCam) ToggleFreeCam();
-                _camPos = _engineCam.transform.position;
-                _yaw = _engineCam.transform.eulerAngles.y;
-                _pitch = _engineCam.transform.eulerAngles.x;
+                // Dedicated HikariEngine Camera — DEFAULT TOP-DOWN
+                EnsureEngineCamera(Vector3.zero);
+                SetTopDownCamera(Vector3.zero, 32f);
+                ScanOverfieldSceneAssets();
 
-                _status = "Empty 3D Map ready (URP Grid Active)! Drag & drop Assets or NPCs into the scene.";
+                _status = "Empty 3D Map Ready (Default Top-Down Camera) — WASD/RMB Pan, Scroll Zoom, Drag/Click to Add Items!";
             }
             catch (Exception ex) { _status = $"Empty Map err: {ex.Message}"; }
         }
@@ -549,39 +883,107 @@ namespace OverfieldBuilder
         {
             var cam = ActiveCam;
             if (cam == null) return;
-            if (!_freeCam) ToggleFreeCam();
-            _camPos = target + new Vector3(0f, 3f, -6f);
-            cam.transform.position = _camPos;
-            cam.transform.LookAt(target);
-            _yaw = cam.transform.eulerAngles.y;
-            _pitch = cam.transform.eulerAngles.x;
-        }
-
-        private void ToggleFreeCam()
-        {
-            var cam = ActiveCam;
-            if (cam == null) return;
-            _freeCam = !_freeCam;
-            if (_freeCam)
+            _freeCam = true;
+            if (_topDownCam)
             {
-                _camPos = cam.transform.position;
-                var e = cam.transform.eulerAngles;
-                _yaw = e.y;
-                _pitch = e.x > 180f ? e.x - 360f : e.x;
+                SetTopDownCamera(target, 20f);
+            }
+            else
+            {
+                _camPos = target + new Vector3(0f, 4f, -7f);
+                cam.transform.position = _camPos;
+                cam.transform.LookAt(target);
+                _yaw = cam.transform.eulerAngles.y;
+                _pitch = cam.transform.eulerAngles.x > 180f ? cam.transform.eulerAngles.x - 360f : cam.transform.eulerAngles.x;
             }
         }
 
-        private void UpdateFreeCam()
+        private void ToggleCameraMode()
         {
             var cam = ActiveCam;
             if (cam == null) return;
+            _topDownCam = !_topDownCam;
+            _freeCam = true;
+            if (_topDownCam)
+            {
+                Vector3 focus = (Selected != null && Selected.Instance != null)
+                    ? Selected.Instance.transform.position
+                    : new Vector3(_camPos.x, 0f, _camPos.z);
+                SetTopDownCamera(focus, Mathf.Max(20f, _camPos.y - focus.y));
+                _status = "Camera: Top-Down (WASD/Arrows Pan, Scroll Zoom, RMB/MMB Drag Pan)";
+            }
+            else
+            {
+                _pitch = 25f;
+                _camPos = new Vector3(_camPos.x, Mathf.Max(4f, _camPos.y * 0.45f), _camPos.z - 12f);
+                cam.transform.position = _camPos;
+                cam.transform.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
+                _status = "Camera: Free-Cam 3D (RMB Look, WASD+Space/Ctrl Fly)";
+            }
+        }
+
+        private void UpdateCamera()
+        {
+            var cam = ActiveCam;
+            if (cam == null) return;
+
+            if (_topDownCam)
+            {
+                // Top-Down Overhead Camera: WASD/Arrows pan XZ, Scroll zooms altitude Y, RMB/MMB drag pans XZ, Alt+RMB rotates yaw
+                float altScale = Mathf.Clamp(_camPos.y * 0.045f, 0.5f, 8f);
+                float spd = _flySpeed * altScale * (Input.GetKey(KeyCode.LeftShift) ? 2.5f : (Input.GetKey(KeyCode.LeftControl) ? 0.25f : 1f)) * Time.unscaledDeltaTime;
+
+                Quaternion yawRot = Quaternion.Euler(0f, _yaw, 0f);
+                Vector3 fwd = yawRot * Vector3.forward;
+                Vector3 right = yawRot * Vector3.right;
+                Vector3 move = Vector3.zero;
+                if (Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.UpArrow)) move += fwd;
+                if (Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.DownArrow)) move -= fwd;
+                if (Input.GetKey(KeyCode.D) || Input.GetKey(KeyCode.RightArrow)) move += right;
+                if (Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.LeftArrow)) move -= right;
+                _camPos += move * spd;
+
+                // Scroll wheel zoom (in viewport)
+                if (IsMouseInViewport())
+                {
+                    float scroll = Input.mouseScrollDelta.y;
+                    if (Mathf.Abs(scroll) > 0.01f)
+                        _camPos.y = Mathf.Clamp(_camPos.y - scroll * Mathf.Max(2.0f, _camPos.y * 0.14f), 3f, 600f);
+                }
+                if (Input.GetKey(KeyCode.Q)) _camPos.y = Mathf.Clamp(_camPos.y + spd * 1.4f, 3f, 600f);
+                if (Input.GetKey(KeyCode.E) && !_playMode) _camPos.y = Mathf.Clamp(_camPos.y - spd * 1.4f, 3f, 600f);
+
+                // RMB or MMB drag pan (Alt+RMB rotates yaw)
+                bool alt = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+                if (Input.GetMouseButton(1) && alt)
+                {
+                    _yaw += Input.GetAxis("Mouse X") * 3.0f;
+                    _isPanning = false;
+                }
+                else if ((Input.GetMouseButton(1) || Input.GetMouseButton(2)) && IsMouseInViewport())
+                {
+                    if (!_isPanning) { _lastPanMouse = Input.mousePosition; _isPanning = true; }
+                    Vector3 delta = Input.mousePosition - _lastPanMouse;
+                    _lastPanMouse = Input.mousePosition;
+                    float panUnit = Mathf.Max(0.02f, _camPos.y * 0.0022f);
+                    _camPos -= (right * delta.x + fwd * delta.y) * panUnit;
+                }
+                else _isPanning = false;
+
+                _pitch = 89f;
+                cam.transform.position = _camPos;
+                cam.transform.rotation = Quaternion.Euler(_pitch, _yaw, 0f);
+                return;
+            }
+
+            // Perspective Free-Cam 3D
             if (Input.GetMouseButton(1))
             {
                 _yaw += Input.GetAxis("Mouse X") * 3.0f;
                 _pitch = Mathf.Clamp(_pitch - Input.GetAxis("Mouse Y") * 3.0f, -85f, 85f);
             }
             var rot = Quaternion.Euler(_pitch, _yaw, 0f);
-            float spd = _flySpeed * (Input.GetKey(KeyCode.LeftShift) ? 3.0f : 1.0f) * Time.unscaledDeltaTime;
+            float fspd = _flySpeed * (Input.GetKey(KeyCode.LeftShift) ? 3.0f : 1.0f) * Time.unscaledDeltaTime;
             Vector3 dir = Vector3.zero;
             if (Input.GetKey(KeyCode.W)) dir += rot * Vector3.forward;
             if (Input.GetKey(KeyCode.S)) dir -= rot * Vector3.forward;
@@ -589,7 +991,7 @@ namespace OverfieldBuilder
             if (Input.GetKey(KeyCode.A)) dir -= rot * Vector3.right;
             if (Input.GetKey(KeyCode.Space)) dir += Vector3.up;
             if (Input.GetKey(KeyCode.LeftControl)) dir -= Vector3.up;
-            _camPos += dir * spd;
+            _camPos += dir * fspd;
             cam.transform.position = _camPos;
             cam.transform.rotation = rot;
         }
@@ -606,7 +1008,7 @@ namespace OverfieldBuilder
                 }
                 var cam = ActiveCam;
                 if (cam == null) return;
-                HikariEntity best = null; float bestDist = 6f;
+                HikariEntity best = null; float bestDist = 8f;
                 foreach (var e in _entities)
                 {
                     if (!e.HasDialogue || e.Lines.Count == 0 || e.Instance == null) continue;
@@ -639,23 +1041,26 @@ namespace OverfieldBuilder
         private void Draw3DOverlayGridAndEntities(Camera cam)
         {
             if (cam == null) return;
-            // 1. URP-proof Blender 3D perspective grid (-20m..+20m, 2m spacing)
-            for (int g = -20; g <= 20; g += 2)
+            if (!_inOverfieldMap)
             {
-                Color cx = g == 0 ? new Color(0.95f, 0.28f, 0.32f, 0.85f) : new Color(0.45f, 0.52f, 0.64f, 0.28f);
-                Color cz = g == 0 ? new Color(0.28f, 0.58f, 0.98f, 0.85f) : new Color(0.45f, 0.52f, 0.64f, 0.28f);
-                DrawLine3D(cam, new Vector3(-20f, 0f, g), new Vector3(20f, 0f, g), cx, g == 0 ? 2.2f : 1.0f);
-                DrawLine3D(cam, new Vector3(g, 0f, -20f), new Vector3(g, 0f, 20f), cz, g == 0 ? 2.2f : 1.0f);
+                for (int g = -20; g <= 20; g += 2)
+                {
+                    Color cx = g == 0 ? new Color(0.95f, 0.28f, 0.32f, 0.85f) : new Color(0.45f, 0.52f, 0.64f, 0.28f);
+                    Color cz = g == 0 ? new Color(0.28f, 0.58f, 0.98f, 0.85f) : new Color(0.45f, 0.52f, 0.64f, 0.28f);
+                    DrawLine3D(cam, new Vector3(-20f, 0f, g), new Vector3(20f, 0f, g), cx, g == 0 ? 2.2f : 1.0f);
+                    DrawLine3D(cam, new Vector3(g, 0f, -20f), new Vector3(g, 0f, 20f), cz, g == 0 ? 2.2f : 1.0f);
+                }
             }
 
-            // 2. Crisp 3D wireframe bounding boxes + labels for every placed entity
+            // 3D wireframe bounding boxes + labels for placed & modified OverField assets
             for (int i = 0; i < _entities.Count; i++)
             {
                 var e = _entities[i];
-                if (e.Instance == null) continue;
+                if (e.Instance == null || !e.Instance.activeInHierarchy) continue;
                 bool isSel = (i == _selIdx);
                 Color col = isSel ? new Color(1f, 0.88f, 0.25f, 0.95f) : (e.Kind switch
                 {
+                    "overfield_asset" => new Color(0.98f, 0.52f, 0.18f, 0.92f),
                     "npc" => new Color(0.12f, 0.88f, 0.96f, 0.9f),
                     "spawn" => new Color(0.98f, 0.32f, 0.38f, 0.9f),
                     "chest" => new Color(0.98f, 0.78f, 0.20f, 0.9f),
@@ -664,17 +1069,21 @@ namespace OverfieldBuilder
                     _ => new Color(0.75f, 0.82f, 0.92f, 0.85f)
                 });
                 var t = e.Instance.transform;
-                Vector3 hs = Vector3.one * 0.5f;
+                var r = e.Instance.GetComponent<Renderer>();
+                Vector3 center = r != null ? r.bounds.center : t.position;
+                Vector3 ext = r != null ? r.bounds.extents : (t.localScale * 0.5f);
+                ext = new Vector3(Mathf.Max(0.35f, ext.x), Mathf.Max(0.35f, ext.y), Mathf.Max(0.35f, ext.z));
+
                 Vector3[] c = new Vector3[8];
                 for (int k = 0; k < 8; k++)
-                    c[k] = t.TransformPoint(new Vector3((k & 1) == 0 ? -hs.x : hs.x, (k & 2) == 0 ? -hs.y : hs.y, (k & 4) == 0 ? -hs.z : hs.z));
+                    c[k] = center + new Vector3((k & 1) == 0 ? -ext.x : ext.x, (k & 2) == 0 ? -ext.y : ext.y, (k & 4) == 0 ? -ext.z : ext.z);
                 int[,] edges = { {0,1},{1,3},{3,2},{2,0}, {4,5},{5,7},{7,6},{6,4}, {0,4},{1,5},{2,6},{3,7} };
-                float lw = isSel ? 2.2f : (e.HasCollider ? 1.5f : 1.0f);
+                float lw = isSel ? 2.4f : 1.4f;
                 for (int ed = 0; ed < 12; ed++) DrawLine3D(cam, c[edges[ed, 0]], c[edges[ed, 1]], col, lw);
 
-                Vector3 lp = cam.WorldToScreenPoint(t.position + Vector3.up * (t.localScale.y * 0.65f + 0.35f));
+                Vector3 lp = cam.WorldToScreenPoint(center + Vector3.up * (ext.y + 0.4f));
                 if (lp.z > 0.1f)
-                    GUI.Label(new Rect(lp.x - 65, Screen.height - lp.y - 12, 160, 22), $"{e.Name}{(e.HasCollider ? "" : " [NoCol]")}");
+                    GUI.Label(new Rect(lp.x - 70, Screen.height - lp.y - 12, 180, 22), $"{(e.IsOverfieldAsset ? "[OF] " : "")}{e.Name}");
             }
         }
 
@@ -686,7 +1095,6 @@ namespace OverfieldBuilder
             if (_playMode) { DrawPlayModeHUD(); return; }
             if (!_uiVisible) return;
 
-            // Interactive Umbrella/Parasol-proven ViewportGizmo (draggable RGB arrows / rings / scale ring!)
             if (Selected != null && Selected.Instance != null && cam != null && !_gizmo.IsModalActive)
             {
                 if (_vpGizmo.DrawAndHandle(Selected.Instance.transform, cam))
@@ -695,126 +1103,249 @@ namespace OverfieldBuilder
 
             float sw = Screen.width, sh = Screen.height;
             DrawTopBar(sw);
+            if (_showMapMenu) DrawOverfieldMapBar(sw);
             DrawHierarchyDock(sh);
             DrawInspectorDock(sw, sh);
             DrawLibraryDock(sw, sh);
 
-            // Blender Modal Transform Banner
             if (_gizmo.IsModalActive)
-                GUI.Box(new Rect(sw * 0.5f - 280, 54, 560, 28), _gizmo.StatusHint);
+                GUI.Box(new Rect(sw * 0.5f - 280, _showMapMenu ? 92 : 54, 560, 28), _gizmo.StatusHint);
 
-            // Floating Drag-and-Drop Ghost Badge
             if (_dragging.HasValue)
             {
                 var mp = Event.current.mousePosition;
-                GUI.Box(new Rect(mp.x + 12, mp.y + 8, 190, 26), $"Drop: {_dragging.Value.Label}");
+                GUI.Box(new Rect(mp.x + 12, mp.y + 8, 210, 26), $"Drop Item: {_dragging.Value.Label}");
             }
         }
 
         private void DrawTopBar(float sw)
         {
             GUI.Box(new Rect(0, 0, sw, 44), "");
+            float x = 8;
+            GUI.Label(new Rect(x, 12, 155, 22), $"Hikari v4.0 [{_loadedMapLabel}]"); x += 158;
+            if (GUI.Button(new Rect(x, 8, 122, 28), _showMapMenu ? "OverField Maps ^" : "OverField Maps v")) _showMapMenu = !_showMapMenu; x += 126;
+            if (GUI.Button(new Rect(x, 8, 92, 28), "Empty Map")) { _offlineMode = true; CreateEmptyMap(); } x += 96;
+            if (GUI.Button(new Rect(x, 8, 92, 28), "Scan Scene")) { ScanOverfieldSceneAssets(); _hierTab = 1; _status = $"Scanned {_scannedOverfieldAssets.Count} OverField scene assets"; } x += 96;
+            if (GUI.Button(new Rect(x, 8, 134, 28), _topDownCam ? "Cam: Top-Down (F6)" : "Cam: Free-Cam (F6)")) ToggleCameraMode(); x += 138;
+            if (GUI.Button(new Rect(x, 8, 108, 28), "Save & Export")) { _hotReload.StartWatching(_packInput, _sceneInput); _hotReload.SaveSceneAndExport(_entities, _sceneId, _removedAssets); _status = _hotReload.LastEvent; } x += 112;
+            if (GUI.Button(new Rect(x, 8, 92, 28), "Load Scene")) { _hotReload.StartWatching(_packInput, _sceneInput); HotReloadSceneInPlace(); } x += 96;
+            if (GUI.Button(new Rect(x, 8, 94, 28), "Play (Ctrl+G)")) { _playMode = true; _talkingNpc = null; } x += 98;
+            GUI.Label(new Rect(x, 12, 36, 22), "Pack:"); x += 36;
+            _packInput = GUI.TextField(new Rect(x, 10, 104, 24), _packInput); x += 108;
+            GUI.Label(new Rect(x, 12, 34, 22), "Map:"); x += 34;
+            _sceneInput = GUI.TextField(new Rect(x, 10, 96, 24), _sceneInput);
+        }
+
+        private void DrawOverfieldMapBar(float sw)
+        {
+            GUI.Box(new Rect(0, 44, sw, 38), "");
             float x = 10;
-            GUI.Label(new Rect(x, 12, 175, 22), "HikariEngine v3.1 Offline"); x += 178;
-            if (GUI.Button(new Rect(x, 8, 124, 28), "+ New Empty Map")) { _offlineMode = true; CreateEmptyMap(); } x += 130;
-            if (GUI.Button(new Rect(x, 8, 118, 28), "Save & Export")) { _hotReload.StartWatching(_packInput, _sceneInput); _hotReload.SaveSceneAndExport(_entities, _sceneId); _status = _hotReload.LastEvent; } x += 124;
-            if (GUI.Button(new Rect(x, 8, 110, 28), "Load Scene")) { _hotReload.StartWatching(_packInput, _sceneInput); HotReloadSceneInPlace(); } x += 116;
-            if (GUI.Button(new Rect(x, 8, 136, 28), _hotReload.Enabled ? "Hot-Reload: ON" : "Hot-Reload: OFF")) _hotReload.Enabled = !_hotReload.Enabled; x += 142;
-            if (GUI.Button(new Rect(x, 8, 126, 28), "Play Test (Ctrl+G)")) { _playMode = true; _talkingNpc = null; } x += 132;
-            GUI.Label(new Rect(x, 12, 42, 22), "Pack:"); x += 40;
-            _packInput = GUI.TextField(new Rect(x, 10, 120, 24), _packInput); x += 126;
-            GUI.Label(new Rect(x, 12, 44, 22), "Map:"); x += 44;
-            _sceneInput = GUI.TextField(new Rect(x, 10, 110, 24), _sceneInput);
+            GUI.Label(new Rect(x, 53, 145, 22), "Load OverField Map:"); x += 145;
+            for (int i = 0; i < _overfieldMaps.Length; i++)
+            {
+                var m = _overfieldMaps[i];
+                if (GUI.Button(new Rect(x, 49, 178, 28), m.Label))
+                    LoadOverfieldScene(m);
+                x += 184;
+            }
         }
 
         private void DrawHierarchyDock(float sh)
         {
-            Rect r = new Rect(0, 44, 232, sh - 228);
-            GUI.Box(r, $"Scene Hierarchy ({_entities.Count})");
-            _hierScroll = GUI.BeginScrollView(new Rect(6, 70, 220, r.height - 62), _hierScroll, new Rect(0, 0, 200, Math.Max(200, _entities.Count * 28 + 10)));
-            for (int i = 0; i < _entities.Count; i++)
+            float top = _showMapMenu ? 82 : 44;
+            Rect r = new Rect(0, top, 254, sh - 184 - top);
+            GUI.Box(r, "");
+
+            // 3 Hierarchy Tabs: Added/Edited | OverField | Removed
+            if (GUI.Button(new Rect(4, top + 4, 80, 24), (_hierTab == 0 ? "* " : "") + $"Edit({_entities.Count})")) _hierTab = 0;
+            if (GUI.Button(new Rect(87, top + 4, 84, 24), (_hierTab == 1 ? "* " : "") + $"OF({_scannedOverfieldAssets.Count})")) { _hierTab = 1; if (_scannedOverfieldAssets.Count == 0) ScanOverfieldSceneAssets(); }
+            if (GUI.Button(new Rect(174, top + 4, 76, 24), (_hierTab == 2 ? "* " : "") + $"Rem({_removedAssets.Count})")) _hierTab = 2;
+
+            GUI.Label(new Rect(6, top + 32, 42, 20), "Filter:");
+            _hierSearchInput = GUI.TextField(new Rect(48, top + 31, 198, 21), _hierSearchInput);
+            string q = (_hierSearchInput ?? "").Trim().ToLowerInvariant();
+
+            float listTop = top + 56;
+            float listH = r.height - 92;
+
+            if (_hierTab == 0)
             {
-                var e = _entities[i];
-                string prefix = i == _selIdx ? "> " : "  ";
-                if (GUI.Button(new Rect(2, i * 28, 196, 24), $"{prefix}[{e.Kind}] {e.Name}"))
-                    _selIdx = i;
+                var shown = new List<int>();
+                for (int i = 0; i < _entities.Count; i++)
+                {
+                    if (string.IsNullOrEmpty(q) || _entities[i].Name.ToLowerInvariant().Contains(q) || _entities[i].Kind.ToLowerInvariant().Contains(q))
+                        shown.Add(i);
+                }
+                _hierScroll = GUI.BeginScrollView(new Rect(4, listTop, 246, listH), _hierScroll, new Rect(0, 0, 224, Math.Max(listH, shown.Count * 26 + 10)));
+                for (int row = 0; row < shown.Count; row++)
+                {
+                    int idx = shown[row];
+                    var e = _entities[idx];
+                    string tag = e.IsOverfieldAsset ? "OF" : e.Kind;
+                    string prefix = idx == _selIdx ? "> " : "  ";
+                    if (GUI.Button(new Rect(2, row * 26, 220, 23), $"{prefix}[{tag}] {e.Name}"))
+                        _selIdx = idx;
+                }
+                GUI.EndScrollView();
             }
-            GUI.EndScrollView();
-            if (GUI.Button(new Rect(8, r.yMax - 30, 104, 24), "Dup (Shift+D)") && Selected != null) DuplicateEntity(Selected);
-            if (GUI.Button(new Rect(118, r.yMax - 30, 104, 24), "Delete") && Selected != null) DeleteSelected();
+            else if (_hierTab == 1)
+            {
+                var shown = new List<SceneAssetRef>();
+                for (int i = 0; i < _scannedOverfieldAssets.Count; i++)
+                {
+                    var s = _scannedOverfieldAssets[i];
+                    if (s.Go == null || !s.Go.activeInHierarchy) continue;
+                    if (string.IsNullOrEmpty(q) || s.Name.ToLowerInvariant().Contains(q) || s.Path.ToLowerInvariant().Contains(q))
+                        shown.Add(s);
+                }
+                int cap = Math.Min(shown.Count, 300);
+                _hierScroll = GUI.BeginScrollView(new Rect(4, listTop, 246, listH), _hierScroll, new Rect(0, 0, 224, Math.Max(listH, cap * 26 + 10)));
+                for (int i = 0; i < cap; i++)
+                {
+                    var s = shown[i];
+                    if (GUI.Button(new Rect(2, i * 26, 220, 23), s.Name))
+                    {
+                        var ent = SelectOrWrapOverfieldAsset(s.Go);
+                        if (ent != null && ent.Instance != null) FocusCameraOn(ent.Instance.transform.position);
+                    }
+                }
+                GUI.EndScrollView();
+            }
+            else
+            {
+                _hierScroll = GUI.BeginScrollView(new Rect(4, listTop, 246, listH), _hierScroll, new Rect(0, 0, 224, Math.Max(listH, _removedAssets.Count * 28 + 10)));
+                for (int i = 0; i < _removedAssets.Count; i++)
+                {
+                    var rem = _removedAssets[i];
+                    GUI.Label(new Rect(4, i * 28 + 3, 150, 22), rem.Name);
+                    if (GUI.Button(new Rect(156, i * 28, 66, 24), "Restore"))
+                    {
+                        RestoreRemovedAsset(i);
+                        break;
+                    }
+                }
+                GUI.EndScrollView();
+            }
+
+            if (GUI.Button(new Rect(6, r.yMax - 30, 118, 25), "Dup (Shift+D)") && Selected != null && !Selected.IsOverfieldAsset) DuplicateEntity(Selected);
+            if (GUI.Button(new Rect(128, r.yMax - 30, 120, 25), "Remove (Del)") && Selected != null) DeleteOrRemoveSelected();
+        }
+
+        private float DrawFloatField(Rect r, string lbl, float val)
+        {
+            GUI.Label(new Rect(r.x, r.y, 18, r.height), lbl);
+            string s = GUI.TextField(new Rect(r.x + 18, r.y, r.width - 20, r.height), val.ToString("0.##", CultureInfo.InvariantCulture));
+            return float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) ? parsed : val;
         }
 
         private void DrawInspectorDock(float sw, float sh)
         {
-            Rect r = new Rect(sw - 322, 44, 322, sh - 228);
-            GUI.Box(r, "Snowdrop Component Inspector");
+            float top = _showMapMenu ? 82 : 44;
+            Rect r = new Rect(sw - 330, top, 330, sh - 184 - top);
+            GUI.Box(r, "Hikari Asset & Component Inspector");
             var e = Selected;
             if (e == null)
             {
-                GUI.Label(new Rect(r.x + 14, r.y + 40, 290, 90), "Select an entity in the 3D scene or Hierarchy.\n\nTip: Drag & drop Props/NPCs from the bottom Library into the 3D viewport, or drag Animations/Actions/Dialogues onto this Inspector!");
+                GUI.Label(new Rect(r.x + 14, r.y + 38, 302, 130),
+                    "Click ANY OverField asset in the 3D viewport (or pick from the 'OF' tab) to move, rotate, scale, or remove it.\n\nOr drag & drop items from the bottom Library (OverField / Props / NPCs) to add new items!");
                 return;
             }
 
-            _inspScroll = GUI.BeginScrollView(new Rect(r.x + 6, r.y + 26, 310, r.height - 34), _inspScroll, new Rect(0, 0, 288, 720));
-            float y = 4, w = 284;
+            _inspScroll = GUI.BeginScrollView(new Rect(r.x + 6, r.y + 26, 318, r.height - 34), _inspScroll, new Rect(0, 0, 296, 820));
+            float y = 4, w = 292;
 
-            GUI.Label(new Rect(4, y, 50, 20), "Name:"); e.Name = GUI.TextField(new Rect(56, y, w - 56, 21), e.Name); y += 26;
-            GUI.Label(new Rect(4, y, 50, 20), "ID:");
-            string idStr = GUI.TextField(new Rect(56, y, 90, 21), e.TargetId.ToString());
-            if (int.TryParse(idStr, out int nid)) e.TargetId = nid;
-            if (GUI.Button(new Rect(152, y, 132, 22), $"Collider: {(e.HasCollider ? "ON" : "OFF")}")) { e.HasCollider = !e.HasCollider; e.ApplyCollider(); }
-            y += 28;
+            GUI.Label(new Rect(4, y, 50, 20), "Name:"); e.Name = GUI.TextField(new Rect(56, y, w - 56, 21), e.Name); y += 25;
+            if (e.IsOverfieldAsset)
+            {
+                GUI.Label(new Rect(4, y, w, 34), $"OverField Asset Path:\n{e.OriginalPath}"); y += 36;
+                if (GUI.Button(new Rect(4, y, 142, 24), "Reset Original Pos")) { e.ResetToOriginal(); _status = $"Reset '{e.Name}' to original OverField transform"; }
+                if (GUI.Button(new Rect(150, y, 142, 24), "Remove Item (Del)")) { DeleteOrRemoveSelected(); GUI.EndScrollView(); return; }
+                y += 30;
+            }
+            else
+            {
+                GUI.Label(new Rect(4, y, 42, 20), "ID:");
+                string idStr = GUI.TextField(new Rect(46, y, 90, 21), e.TargetId.ToString());
+                if (int.TryParse(idStr, out int nid)) e.TargetId = nid;
+                if (GUI.Button(new Rect(142, y, 150, 22), $"Collider: {(e.HasCollider ? "ON" : "OFF")}")) { e.HasCollider = !e.HasCollider; e.ApplyCollider(); }
+                y += 28;
+            }
 
-            // Blender Transform Component
+            // Precise Numeric Position / Rotation / Scale Editor + Gizmo buttons
             e.SyncFromInstance();
-            GUI.Label(new Rect(4, y, w, 20), $"Transform  X:{e.Pos.x:0.0}  Y:{e.Pos.y:0.0}  Z:{e.Pos.z:0.0}"); y += 22;
-            if (GUI.Button(new Rect(4, y, 90, 24), (_vpGizmo.Mode == 0 ? "* " : "") + "Move (G)")) { _vpGizmo.Mode = 0; _gizmo.BeginModal(e, GizmoMode.Grab); }
-            if (GUI.Button(new Rect(98, y, 90, 24), (_vpGizmo.Mode == 1 ? "* " : "") + "Rotate (R)")) { _vpGizmo.Mode = 1; _gizmo.BeginModal(e, GizmoMode.Rotate); }
-            if (GUI.Button(new Rect(192, y, 92, 24), (_vpGizmo.Mode == 2 ? "* " : "") + "Scale (S)")) { _vpGizmo.Mode = 2; _gizmo.BeginModal(e, GizmoMode.Scale); }
+            Vector3 oldPos = e.Pos, oldRot = e.RotEuler, oldScale = e.Scale;
+            GUI.Label(new Rect(4, y, w, 18), "Position (m):"); y += 19;
+            float px = DrawFloatField(new Rect(4, y, 94, 21), "X", e.Pos.x);
+            float py = DrawFloatField(new Rect(102, y, 94, 21), "Y", e.Pos.y);
+            float pz = DrawFloatField(new Rect(200, y, 94, 21), "Z", e.Pos.z);
+            y += 24;
+            GUI.Label(new Rect(4, y, w, 18), "Rotation (deg):"); y += 19;
+            float rx = DrawFloatField(new Rect(4, y, 94, 21), "X", e.RotEuler.x);
+            float ry = DrawFloatField(new Rect(102, y, 94, 21), "Y", e.RotEuler.y);
+            float rz = DrawFloatField(new Rect(200, y, 94, 21), "Z", e.RotEuler.z);
+            y += 24;
+            GUI.Label(new Rect(4, y, w, 18), "Scale:"); y += 19;
+            float sx = DrawFloatField(new Rect(4, y, 94, 21), "X", e.Scale.x);
+            float sy = DrawFloatField(new Rect(102, y, 94, 21), "Y", e.Scale.y);
+            float sz = DrawFloatField(new Rect(200, y, 94, 21), "Z", e.Scale.z);
+            y += 26;
+
+            Vector3 newPos = new Vector3(px, py, pz);
+            Vector3 newRot = new Vector3(rx, ry, rz);
+            Vector3 newScale = new Vector3(sx, sy, sz);
+            if (newPos != oldPos || newRot != oldRot || newScale != oldScale)
+            {
+                e.Pos = newPos; e.RotEuler = newRot; e.Scale = newScale;
+                e.ApplyToInstance();
+            }
+
+            if (GUI.Button(new Rect(4, y, 94, 24), (_vpGizmo.Mode == 0 ? "* " : "") + "Move (G)")) { _vpGizmo.Mode = 0; _gizmo.BeginModal(e, GizmoMode.Grab); }
+            if (GUI.Button(new Rect(102, y, 94, 24), (_vpGizmo.Mode == 1 ? "* " : "") + "Rotate (R)")) { _vpGizmo.Mode = 1; _gizmo.BeginModal(e, GizmoMode.Rotate); }
+            if (GUI.Button(new Rect(200, y, 94, 24), (_vpGizmo.Mode == 2 ? "* " : "") + "Scale (S)")) { _vpGizmo.Mode = 2; _gizmo.BeginModal(e, GizmoMode.Scale); }
             y += 32;
 
-            // Animation Component (Snowdrop Slot)
+            // Animation Component
             GUI.Box(new Rect(4, y, w, 54), "");
-            if (GUI.Button(new Rect(10, y + 4, 150, 22), e.HasAnimation ? "[v] Animation Comp" : "[+] Add Animation")) e.HasAnimation = !e.HasAnimation;
+            if (GUI.Button(new Rect(10, y + 4, 154, 22), e.HasAnimation ? "[v] Animation Comp" : "[+] Add Animation")) e.HasAnimation = !e.HasAnimation;
             if (e.HasAnimation)
             {
-                e.AnimationClip = GUI.TextField(new Rect(10, y + 29, 190, 21), e.AnimationClip);
-                if (GUI.Button(new Rect(206, y + 28, 76, 22), "Play")) e.ApplyAnimation();
+                e.AnimationClip = GUI.TextField(new Rect(10, y + 29, 194, 21), e.AnimationClip);
+                if (GUI.Button(new Rect(210, y + 28, 78, 22), "Play")) e.ApplyAnimation();
             }
             y += 60;
 
-            // Action / Behavior Component (Snowdrop Slot)
+            // Action / Behavior Component
             GUI.Box(new Rect(4, y, w, 54), "");
-            if (GUI.Button(new Rect(10, y + 4, 150, 22), e.HasAction ? "[v] Action Component" : "[+] Add Action")) e.HasAction = !e.HasAction;
+            if (GUI.Button(new Rect(10, y + 4, 154, 22), e.HasAction ? "[v] Action Component" : "[+] Add Action")) e.HasAction = !e.HasAction;
             if (e.HasAction)
             {
-                e.ActionType = GUI.TextField(new Rect(10, y + 29, 160, 21), e.ActionType);
-                GUI.Label(new Rect(176, y + 29, 44, 20), "Rad:");
-                string rs = GUI.TextField(new Rect(220, y + 29, 60, 21), e.ActionRadius.ToString("0.0"));
-                if (float.TryParse(rs, out float nr)) e.ActionRadius = nr;
+                e.ActionType = GUI.TextField(new Rect(10, y + 29, 162, 21), e.ActionType);
+                GUI.Label(new Rect(178, y + 29, 44, 20), "Rad:");
+                string rs = GUI.TextField(new Rect(224, y + 29, 64, 21), e.ActionRadius.ToString("0.0", CultureInfo.InvariantCulture));
+                if (float.TryParse(rs, NumberStyles.Float, CultureInfo.InvariantCulture, out float nr)) e.ActionRadius = nr;
             }
             y += 60;
 
-            // Dialogue Component (Snowdrop Story Slot — type directly!)
-            GUI.Box(new Rect(4, y, w, 340), "");
-            if (GUI.Button(new Rect(10, y + 4, 160, 22), e.HasDialogue ? "[v] Dialogue Component" : "[+] Add Dialogue"))
+            // Dialogue Component
+            GUI.Box(new Rect(4, y, w, 310), "");
+            if (GUI.Button(new Rect(10, y + 4, 164, 22), e.HasDialogue ? "[v] Dialogue Component" : "[+] Add Dialogue"))
             {
                 e.HasDialogue = !e.HasDialogue;
                 if (e.HasDialogue && e.Lines.Count == 0) e.Lines.Add(new HikariDialogueLine { Speaker = e.Name, Text = "Hello!", End = true });
             }
             if (e.HasDialogue)
             {
-                if (GUI.Button(new Rect(182, y + 4, 98, 22), "+ Add Line"))
+                if (GUI.Button(new Rect(188, y + 4, 100, 22), "+ Add Line"))
                     e.Lines.Add(new HikariDialogueLine { Speaker = e.Name, Text = "", End = true });
                 float ly = y + 32;
-                for (int i = 0; i < e.Lines.Count && ly < y + 315; i++)
+                for (int i = 0; i < e.Lines.Count && ly < y + 285; i++)
                 {
                     var ln = e.Lines[i];
-                    ln.Speaker = GUI.TextField(new Rect(10, ly, 90, 20), ln.Speaker);
-                    if (GUI.Button(new Rect(254, ly, 26, 20), "X")) { e.Lines.RemoveAt(i); break; }
+                    ln.Speaker = GUI.TextField(new Rect(10, ly, 92, 20), ln.Speaker);
+                    if (GUI.Button(new Rect(260, ly, 26, 20), "X")) { e.Lines.RemoveAt(i); break; }
                     ly += 22;
-                    ln.Text = GUI.TextArea(new Rect(10, ly, 270, 38), ln.Text);
-                    ly += 44;
+                    ln.Text = GUI.TextArea(new Rect(10, ly, 276, 36), ln.Text);
+                    ly += 42;
                 }
             }
             GUI.EndScrollView();
@@ -824,26 +1355,25 @@ namespace OverfieldBuilder
         {
             Rect r = new Rect(0, sh - 184, sw, 184);
             GUI.Box(r, "");
-            float tx = 10;
+            float tx = 8;
             for (int i = 0; i < _libTabs.Length; i++)
             {
-                if (GUI.Button(new Rect(tx, r.y + 6, 98, 24), (_libTab == i ? "* " : "") + _libTabs[i])) _libTab = i;
-                tx += 104;
+                if (GUI.Button(new Rect(tx, r.y + 6, 86, 24), (_libTab == i ? "* " : "") + _libTabs[i])) _libTab = i;
+                tx += 90;
             }
-            GUI.Label(new Rect(tx + 8, r.y + 8, 52, 20), "Search:");
-            _searchInput = GUI.TextField(new Rect(tx + 62, r.y + 6, 150, 22), _searchInput);
-            GUI.Label(new Rect(tx + 220, r.y + 8, 76, 20), "Yoo Prefab:");
-            _customPrefabInput = GUI.TextField(new Rect(tx + 296, r.y + 6, 220, 22), _customPrefabInput);
-            if (GUI.Button(new Rect(tx + 522, r.y + 6, 92, 24), "Spawn Yoo") && !string.IsNullOrWhiteSpace(_customPrefabInput))
+            GUI.Label(new Rect(tx + 6, r.y + 8, 48, 20), "Search:");
+            _searchInput = GUI.TextField(new Rect(tx + 54, r.y + 6, 132, 22), _searchInput);
+            GUI.Label(new Rect(tx + 192, r.y + 8, 72, 20), "Yoo Prefab:");
+            _customPrefabInput = GUI.TextField(new Rect(tx + 264, r.y + 6, 220, 22), _customPrefabInput);
+            if (GUI.Button(new Rect(tx + 490, r.y + 6, 94, 24), "+ Add Yoo") && !string.IsNullOrWhiteSpace(_customPrefabInput))
             {
-                var it = new LibraryItem { Category = "Props", Label = "YooPrefab", Kind = "prop", AssetOrValue = _customPrefabInput.Trim(), Tint = Color.white };
-                var cam = Camera.main;
-                Vector3 p = cam != null ? cam.transform.position + cam.transform.forward * 6f : Vector3.zero;
-                var ent = SpawnEntityFromItem(it, p);
+                var it = new LibraryItem { Category = "OverField", Label = "OverFieldItem", Kind = "prop", AssetOrValue = _customPrefabInput.Trim(), Tint = Color.white };
+                var ent = SpawnEntityFromItem(it, GetViewportCenterDropPos());
                 _selIdx = _entities.IndexOf(ent);
+                _hierTab = 0;
+                _status = $"Added YooAsset prefab '{_customPrefabInput.Trim()}'";
             }
 
-            // Drag-and-Drop Asset Cards
             string tabName = _libTabs[_libTab];
             var items = new List<LibraryItem>();
             foreach (var it in _library)
@@ -853,14 +1383,28 @@ namespace OverfieldBuilder
                 items.Add(it);
             }
 
-            _libScroll = GUI.BeginScrollView(new Rect(8, r.y + 36, sw - 16, 114), _libScroll, new Rect(0, 0, Math.Max(sw - 32, items.Count * 138), 96));
+            _libScroll = GUI.BeginScrollView(new Rect(8, r.y + 36, sw - 16, 114), _libScroll, new Rect(0, 0, Math.Max(sw - 32, items.Count * 140), 96));
             for (int i = 0; i < items.Count; i++)
             {
-                Rect card = new Rect(i * 136 + 4, 4, 128, 86);
+                Rect card = new Rect(i * 138 + 4, 4, 130, 86);
                 GUI.Box(card, "");
-                GUI.Label(new Rect(card.x + 8, card.y + 10, 112, 38), items[i].Label);
-                GUI.Label(new Rect(card.x + 8, card.y + 52, 112, 22), $"Drag [{items[i].Kind}]");
-                if (Event.current.type == EventType.MouseDown && Event.current.button == 0 && card.Contains(Event.current.mousePosition))
+                GUI.Label(new Rect(card.x + 8, card.y + 8, 114, 34), items[i].Label);
+                if (items[i].Kind != "anim" && items[i].Kind != "action" && items[i].Kind != "dialogue")
+                {
+                    if (GUI.Button(new Rect(card.x + 8, card.y + 54, 54, 22), "+ Add"))
+                    {
+                        var ent = SpawnEntityFromItem(items[i], GetViewportCenterDropPos());
+                        _selIdx = _entities.IndexOf(ent);
+                        _hierTab = 0;
+                        _status = $"Added {ent.Name} at Top-Down center";
+                    }
+                    GUI.Label(new Rect(card.x + 68, card.y + 56, 56, 20), "or Drag");
+                }
+                else
+                {
+                    GUI.Label(new Rect(card.x + 8, card.y + 54, 114, 22), $"Drag [{items[i].Kind}]");
+                }
+                if (Event.current.type == EventType.MouseDown && Event.current.button == 0 && new Rect(card.x, card.y, card.width, 52).Contains(Event.current.mousePosition))
                 {
                     _dragging = items[i];
                     Event.current.Use();
@@ -874,7 +1418,7 @@ namespace OverfieldBuilder
         private void DrawPlayModeHUD()
         {
             float sw = Screen.width, sh = Screen.height;
-            GUI.Box(new Rect(sw * 0.5f - 210, 12, 420, 30), "PLAY TEST (WYSIWYP) — WASD Move | E = Talk to NPC | Ctrl+G = Editor");
+            GUI.Box(new Rect(sw * 0.5f - 220, 12, 440, 30), "PLAY TEST (WYSIWYP) — WASD Move | E = Talk to NPC | Ctrl+G = Editor");
             if (_talkingNpc != null && _talkLineIdx < _talkingNpc.Lines.Count)
             {
                 var ln = _talkingNpc.Lines[_talkLineIdx];
